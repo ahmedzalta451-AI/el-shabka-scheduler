@@ -1,0 +1,36 @@
+# Daily retrain + domestic state refresh for El Shabka (scripts/retrain.py in the site repo).
+# Keeps data/team_state.csv, the simulation, the global Elo inputs and the retrain log current.
+# The script has its own guard rails (a worse model is never swapped in). Commits go to the
+# site repo main; git deployments are off, so nothing is deployed and the live site is not touched.
+name: retrain
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+concurrency:
+  group: retrain
+  cancel-in-progress: false
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ahmedzalta451-AI/el-shabka-predictions
+          token: ${{ secrets.GH_COMMIT_TOKEN }}
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install
+        run: pip install -q -r requirements.txt scikit-learn requests
+      - name: Retrain and push
+        env:
+          GH_TOKEN: ${{ secrets.GH_COMMIT_TOKEN }}
+        run: |
+          git config user.name "El Shabka"
+          git config user.email "ahmedzalta451@gmail.com"
+          python scripts/retrain.py --push 2>&1 | tail -40
