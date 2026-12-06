@@ -3,9 +3,12 @@
 # The script has its own guard rails (a worse model is never swapped in). Commits go to the
 # site repo main; git deployments are off, so nothing is deployed and the live site is not touched.
 name: retrain
+# No cron on purpose. A once-a-day schedule can be dropped under load and GitHub never
+# retries it (the 01:30Z slot on Dec 6 was missed that way, with no run recorded at all).
+# tools/collect.py in this repo dispatches this workflow on the collector's 5-minute loop as
+# soon as the 01:30Z slot is due and today has no retrain run, so a missed slot is caught
+# within minutes. workflow_dispatch stays for manual runs.
 on:
-  schedule:
-    - cron: "30 1 * * *"
   workflow_dispatch:
 concurrency:
   group: retrain
