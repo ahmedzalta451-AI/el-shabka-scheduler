@@ -36,12 +36,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts  # noqa: E402 - lives next to this script
 
 
+# الـ sha اللي الكوليكتور ده شغال عليه. بيتكتب في الـ heartbeat، والفحص اللي في فيرسيل
+# بيقارنه بـ main: كوليكتور شغال على كود قديم حاجة لازم تتقال، مش حاجة تفضل مستخبية.
+RUNNER_SHA = os.environ.get("GITHUB_SHA", "").strip()
+
+
 def call(route):
     t = time.time()
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            r = client.get("/api/cron/" + route, headers=HDR)
+            r = client.get("/api/cron/" + route, headers=HDR,
+                           params={"runner_sha": RUNNER_SHA} if RUNNER_SHA else None)
         try:
             body = r.json()
         except Exception:  # noqa: BLE001
