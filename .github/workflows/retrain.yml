@@ -28,8 +28,14 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements.txt
+      # opencv-python-headless is pinned below 5 on purpose. OpenCV 5 moved the Haar cascade API
+      # (cv2.CascadeClassifier) out of the main package into opencv_contrib, so 5.x makes
+      # scripts/build_tow_photos.py throw "AttributeError: module 'cv2' has no attribute
+      # 'CascadeClassifier'" and the team-of-week faces stop rebuilding while the run stays green.
+      # 4.x is the version that worked; do not unpin or bump this without running
+      # build_tow_photos.py on the new version first.
       - name: Install
-        run: pip install -q -r requirements.txt scikit-learn requests opencv-python-headless
+        run: pip install -q -r requirements.txt scikit-learn requests "opencv-python-headless<5"
       - name: Retrain and push
         env:
           GH_TOKEN: ${{ secrets.GH_COMMIT_TOKEN }}
