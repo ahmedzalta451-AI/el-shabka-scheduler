@@ -175,5 +175,16 @@ while True:
     try:
         maybe_retrain()
     except Exception as exc:  # noqa: BLE001
-        print("%s retrain check failed: %s: %s"
-              % (time.strftime("%H:%M:%SZ", time.gmtime()), type(exc).__name__, str(exc)[:120]), flush=True)
+        msg = "%s retrain check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                   type(exc).__name__, str(exc)[:120])
+        print(msg, flush=True)
+        # الخطأ ده كان بيتبعت في اللوج وخلاص. لو الفحص نفسه بيفشل، مفيش ريترين بيتبعت ومحدش
+        # بيعرف، وده نفس النوع اللي قعد الصبح مستخبي: حاجة بتفشل وبتفضل ساكتة.
+        try:
+            alerts.shout("retrain", "the retrain check itself is failing", [
+                "- " + msg,
+                "- يعني الريترين اليومي مش اتبعت، أو حالته مش مقروءة من جيتهاب",
+                "- الإنذار ده هيفضل يتكرر لحد ما نداء جيتهاب ينجح"])
+        except Exception as shout_exc:  # noqa: BLE001 - الإنذار نفسه مايوقعش الكوليكتور
+            print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                             type(shout_exc).__name__), flush=True)
