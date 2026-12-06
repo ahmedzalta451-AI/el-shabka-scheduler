@@ -1,0 +1,289 @@
+"""Alarms for the three failures that used to happen silently.
+
+Every alarm does two things: prints one line to the collector log (counts only, the log is
+public) and opens a GitHub issue in the private lab repo, so the failure survives longer than
+a scrollback buffer. A title already open is commented on, not duplicated, and at most once
+per COMMENT_COOLDOWN so a long outage does not open a hundred issues.
+
+The three:
+
+  heartbeat  the collector stopped writing data_private/heartbeat/<job>.json
+  retrain    today's retrain run failed or was cancelled, and collect.py used to count that
+             as "already handled today", so one failure cost a whole day
+  unsettled  a fixture kicked off hours ago and still has no result - the failure that bit us
+             on 5 December, when 20 of 45 fixtures went unsettled with nothing saying so
+
+  python alerts.py selftest   fire all three with injected inputs, print what happened, close
+                              the test issues again
+"""
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+LAB_REPO = "ahmedzalta451-AI/el-shabka-lab"
+ALARM_TITLE_PREFIX = "[alarm]"
+
+# a job that has not written its heartbeat for this long is treated as stopped
+HEARTBEAT_MAX_AGE = {"results": 20 * 60, "lab": 45 * 60}
+
+# a fixture with no result this long after kickoff is an alarm, not a wait
+UNSETTLED_GRACE_HOURS = 4
+
+# the same open issue gets a new comment at most this often
+COMMENT_COOLDOWN = 6 * 3600
+
+
+def _token():
+    tok = os.environ.get("GH_COMMIT_TOKEN") or ""
+    if not tok:
+        raise RuntimeError("GH_COMMIT_TOKEN is not set")
+    return tok
+
+
+def api(path, method="GET", body=None):
+    """One GitHub API call. Raises on failure; callers decide what that means."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        "https://api.github.com" + path, data=data, method=method,
+        headers={"Authorization": "Bearer " + _token(),
+                 "Accept": "application/vnd.github+json",
+                 "User-Agent": "el-shabka-alarms"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read().decode("utf-8", "replace")
+    return json.loads(raw) if raw.strip() else {}
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _stamp(dt=None):
+    return (dt or _now()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ------------------------------------------------------------------ heartbeats
+
+def read_heartbeat(job):
+    """The last heartbeat a job wrote, or None when the file is missing."""
+    path = "/repos/%s/contents/data_private/heartbeat/%s.json" % (LAB_REPO, job)
+    try:
+        d = api(path)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    content = d.get("content")
+    if not content:
+        return None
+    return json.loads(base64.b64decode(content).decode("utf-8"))
+
+
+def heartbeat_alarm(now=None, read=read_heartbeat):
+    """(job, age_seconds, last_run) for every job whose heartbeat is too old."""
+    now = now or _now()
+    stale = []
+    for job, limit in HEARTBEAT_MAX_AGE.items():
+        hb = read(job)
+        if not hb or not hb.get("last_run_utc"):
+            stale.append((job, None, None))
+            continue
+        try:
+            last = datetime.strptime(hb["last_run_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            stale.append((job, None, hb.get("last_run_utc")))
+            continue
+        age = (now - last).total_seconds()
+        if age > limit:
+            stale.append((job, int(age), hb["last_run_utc"]))
+    return stale
+
+
+# ------------------------------------------------------------------ results
+
+def unsettled(entries, now=None, grace_hours=UNSETTLED_GRACE_HOURS):
+    """Fixtures whose kickoff is well past and which still carry no result."""
+    now = now or _now()
+    out = []
+    for e in entries or []:
+        if e.get("result") or e.get("state"):
+            continue
+        raw = e.get("kickoff_utc")
+        if not raw:
+            continue
+        try:
+            ko = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        hours = (now - ko).total_seconds() / 3600.0
+        if hours >= grace_hours:
+            out.append({"date": e.get("date"), "competition": e.get("competition"),
+                        "home": e.get("home"), "away": e.get("away"),
+                        "hours": round(hours, 1)})
+    out.sort(key=lambda r: -r["hours"])
+    return out
+
+
+# ------------------------------------------------------------------ shouting
+
+def _open_issue(title):
+    q = "/repos/%s/issues?state=open&per_page=100" % LAB_REPO
+    for issue in api(q):
+        if issue.get("title") == title and "pull_request" not in issue:
+            return issue
+    return None
+
+
+def _last_comment_age(issue):
+    comments = api("/repos/%s/issues/%s/comments?per_page=100" % (LAB_REPO, issue["number"]))
+    if not comments:
+        return None
+    last = datetime.fromisoformat(comments[-1]["created_at"].replace("Z", "+00:00"))
+    return (_now() - last).total_seconds()
+
+
+def shout(kind, title, lines, force=False):
+    """Open (or bump) the alarm issue. Returns (action, url)."""
+    title = "%s %s" % (ALARM_TITLE_PREFIX, title)
+    body = "\n".join(lines) + "\n\n_%s, alarm `%s` fired %s_" % ("el-shabka collector", kind, _stamp())
+    try:
+        existing = _open_issue(title)
+        if existing:
+            age = _last_comment_age(existing)
+            if not force and age is not None and age < COMMENT_COOLDOWN:
+                print("ALARM %s (still open, issue #%s, %s)" % (kind, existing["number"], existing["html_url"]),
+                      flush=True)
+                return "kept", existing["html_url"]
+            api("/repos/%s/issues/%s/comments" % (LAB_REPO, existing["number"]), "POST", {"body": body})
+            print("ALARM %s (bumped issue #%s %s)" % (kind, existing["number"], existing["html_url"]), flush=True)
+            return "bumped", existing["html_url"]
+        issue = api("/repos/%s/issues" % LAB_REPO, "POST", {"title": title, "body": body})
+        print("ALARM %s (opened issue #%s %s)" % (kind, issue["number"], issue["html_url"]), flush=True)
+        return "opened", issue["html_url"]
+    except Exception as exc:  # noqa: BLE001 - the alarm must never stop the collector
+        print("ALARM %s could not be raised: %s: %s" % (kind, type(exc).__name__, str(exc)[:120]), flush=True)
+        return "failed", None
+
+
+def close_test_issue(url):
+    number = url.rstrip("/").rsplit("/", 1)[-1]
+    api("/repos/%s/issues/%s" % (LAB_REPO, number), "PATCH", {"state": "closed", "state_reason": "completed"})
+
+
+# ------------------------------------------------------------------ checks
+
+def check_heartbeats(now=None):
+    stale = heartbeat_alarm(now=now)
+    if not stale:
+        return None
+    lines = []
+    for job, age, last in stale:
+        if age is None:
+            lines.append("- `%s`: no readable heartbeat (%s)" % (job, last or "file missing"))
+        else:
+            lines.append("- `%s`: last heartbeat %s, %d minutes ago (limit %d)"
+                         % (job, last, age // 60, HEARTBEAT_MAX_AGE[job] // 60))
+    lines.append("")
+    lines.append("Nothing has been collecting results since then. Check the collector workflow runs.")
+    return shout("heartbeat", "collector heartbeat stopped", lines)
+
+
+def check_unsettled(entries, now=None):
+    late = unsettled(entries, now=now)
+    if not late:
+        return None
+    lines = ["%d fixture(s) kicked off more than %d hours ago and still have no result:"
+             % (len(late), UNSETTLED_GRACE_HOURS), ""]
+    for r in late[:40]:
+        lines.append("- %s %s | %s vs %s | %.1fh after kickoff"
+                     % (r["date"], r["competition"], r["home"], r["away"], r["hours"]))
+    if len(late) > 40:
+        lines.append("- ... and %d more" % (len(late) - 40))
+    lines.append("")
+    lines.append("The matcher writes nothing rather than guess, so these need a source that has the score.")
+    return shout("unsettled", "%d fixture(s) finished with no result" % len(late), lines)
+
+
+# ------------------------------------------------------------------ selftest
+
+def _selftest():
+    """Fire all three alarms with injected inputs, then close the test issues."""
+    now = _now()
+    print("== heartbeat: real files")
+    print("  stale now:", heartbeat_alarm(now=now) or "none (correct when the collector is up)")
+
+    print("== heartbeat: injected 90-minute-old heartbeat")
+    fake = {"results": {"job": "results", "last_run_utc": _stamp(now.replace(microsecond=0))}}
+    fake["results"]["last_run_utc"] = _stamp(datetime.fromtimestamp(now.timestamp() - 90 * 60, timezone.utc))
+    got = heartbeat_alarm(now=now, read=lambda job: fake.get(job))
+    print("  detected:", got)
+    lines = ["- `results`: last heartbeat %s, 90 minutes ago (limit %d)" % (fake["results"]["last_run_utc"],
+                                                                          HEARTBEAT_MAX_AGE["results"] // 60),
+             "", "selftest: this is a fabricated heartbeat, the issue closes right after."]
+    action, url = shout("heartbeat", "selftest: collector heartbeat stopped", lines, force=True)
+    if url:
+        close_test_issue(url)
+        print("  closed:", url)
+
+    print("== unsettled: injected fixture 5h past kickoff")
+    entries = [{"date": "2026-12-05", "competition": "test", "home": "Home FC", "away": "Away FC",
+                "kickoff_utc": _stamp(datetime.fromtimestamp(now.timestamp() - 5 * 3600, timezone.utc)),
+                "result": None}]
+    print("  detected:", unsettled(entries, now=now))
+    action, url = shout("unsettled", "selftest: 1 fixture(s) finished with no result",
+                        ["- 2026-12-05 test | Home FC vs Away FC | 5.0h after kickoff",
+                         "", "selftest: fabricated fixture, the issue closes right after."], force=True)
+    if url:
+        close_test_issue(url)
+        print("  closed:", url)
+
+    print("== retrain: decision table")
+    for runs, label in [
+        ([], "no run today -> dispatch"),
+        ([{"status": "completed", "conclusion": "success", "created_at": "2026-12-06T01:31:00Z"}], "succeeded -> skip"),
+        ([{"status": "in_progress", "conclusion": None, "created_at": "2026-12-06T01:31:00Z"}], "running -> wait"),
+        ([{"status": "completed", "conclusion": "failure", "created_at": "2026-12-06T01:31:00Z"}], "failed -> retry"),
+    ]:
+        print("  %-28s %s" % (label, retrain_decision(runs, datetime(2026, 12, 6, 3, 0, tzinfo=timezone.utc))))
+    action, url = shout("retrain", "selftest: daily retrain failed", [
+        "- run 00000000000 concluded `failure` for today's 01:30Z slot",
+        "- re-dispatched once (attempt 2 of 3)",
+        "", "selftest: fabricated run, the issue closes right after."], force=True)
+    if url:
+        close_test_issue(url)
+        print("  closed:", url)
+    print("selftest done")
+
+
+def retrain_decision(runs, now=None, max_attempts=3, slot_hour=1, slot_minute=30):
+    """What the collector should do about today's retrain, given GitHub's run list.
+
+    Returns (action, reason): action is "dispatch", "wait", "skip" or "exhausted".
+    """
+    now = now or _now()
+    slot = now.replace(hour=slot_hour, minute=slot_minute, second=0, microsecond=0)
+    if now < slot:
+        return "wait", "before today's 01:30Z slot"
+    todays = [r for r in runs or []
+              if datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")) >= slot]
+    if not todays:
+        return "dispatch", "no retrain run today"
+    live = [r for r in todays if r.get("status") in ("queued", "in_progress", "pending", "requested", "waiting")]
+    if live:
+        return "wait", "run %s is %s" % (live[0].get("id", "?"), live[0]["status"])
+    if any(r.get("conclusion") == "success" for r in todays):
+        return "skip", "already succeeded today"
+    if len(todays) >= max_attempts:
+        return "exhausted", "%d attempts today, all unsuccessful" % len(todays)
+    return "dispatch", "attempt %d failed (%s), retrying" % (len(todays), todays[0].get("conclusion"))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "selftest":
+        _selftest()
+    else:
+        print(__doc__)

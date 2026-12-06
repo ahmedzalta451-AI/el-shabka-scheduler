@@ -9,6 +9,10 @@ collectors handle private data and this repo's logs are public.
 The same loop also dispatches the daily retrain workflow once its 01:30Z slot is due and
 GitHub shows no retrain run for today. A once-a-day cron can be dropped under load with no
 retry, and this loop already runs every 5 minutes, so the retrain is driven from here.
+
+Three things used to fail silently and are now alarms (see alerts.py): a collector heartbeat
+that stops, a retrain that fails (it used to count as "handled today" and cost a whole day),
+and a fixture that kicked off hours ago with no result.
 """
 import io, os, sys, time, json, secrets, contextlib, urllib.request
 from datetime import datetime, timezone
@@ -27,6 +31,9 @@ RETRAIN_WORKFLOW = "retrain.yml"
 RETRAIN_SLOT_UTC = (1, 30)  # daily retrain slot, UTC
 RETRAIN_CHECK_EVERY = 600  # seconds between checks inside one process
 _retrain_checked = [0.0]
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import alerts  # noqa: E402 - lives next to this script
 
 
 def call(route):
@@ -71,6 +78,10 @@ def maybe_retrain():
 
     Stateless on purpose: GitHub's own run list decides, so a fresh collector process after a
     handover cannot dispatch a second retrain, and a missed slot is picked up within minutes.
+
+    A failed run is not "handled today": the decision comes from alerts.retrain_decision, which
+    retries a failed or cancelled run up to three attempts in the day and shouts on each retry,
+    and shouts again when the attempts run out.
     """
     now = time.time()
     if now - _retrain_checked[0] < RETRAIN_CHECK_EVERY:
@@ -80,28 +91,68 @@ def maybe_retrain():
     slot = utc.replace(hour=RETRAIN_SLOT_UTC[0], minute=RETRAIN_SLOT_UTC[1], second=0, microsecond=0)
     if utc < slot:
         return
-    runs = gh("/repos/%s/actions/workflows/%s/runs?per_page=5" % (SCHED_REPO, RETRAIN_WORKFLOW))
-    newest = (runs.get("workflow_runs") or [None])[0]
-    if newest:
-        created = datetime.fromisoformat(newest["created_at"].replace("Z", "+00:00"))
-        if created >= slot:
-            print("%s retrain already handled today: run %s %s/%s (%s)"
-                  % (time.strftime("%H:%M:%SZ", time.gmtime()), newest["id"], newest["status"],
-                     newest.get("conclusion"), newest["event"]), flush=True)
-            return
-        if newest["status"] in ("queued", "in_progress", "pending", "requested", "waiting"):
-            print("%s retrain %s is %s, not dispatching"
-                  % (time.strftime("%H:%M:%SZ", time.gmtime()), newest["id"], newest["status"]), flush=True)
-            return
-    gh("/repos/%s/actions/workflows/%s/dispatches" % (SCHED_REPO, RETRAIN_WORKFLOW), "POST", {"ref": "main"})
-    print("%s dispatched retrain for today's %02d:%02dZ slot"
-          % (time.strftime("%H:%M:%SZ", time.gmtime()), RETRAIN_SLOT_UTC[0], RETRAIN_SLOT_UTC[1]), flush=True)
+    runs = gh("/repos/%s/actions/workflows/%s/runs?per_page=20" % (SCHED_REPO, RETRAIN_WORKFLOW))
+    action, reason = alerts.retrain_decision(
+        runs.get("workflow_runs") or [], now=utc,
+        slot_hour=RETRAIN_SLOT_UTC[0], slot_minute=RETRAIN_SLOT_UTC[1])
+    stamp = time.strftime("%H:%M:%SZ", time.gmtime())
+    if action == "dispatch":
+        gh("/repos/%s/actions/workflows/%s/dispatches" % (SCHED_REPO, RETRAIN_WORKFLOW), "POST", {"ref": "main"})
+        print("%s dispatched retrain for today's %02d:%02dZ slot (%s)"
+              % (stamp, RETRAIN_SLOT_UTC[0], RETRAIN_SLOT_UTC[1], reason), flush=True)
+        if reason.startswith("attempt"):
+            alerts.shout("retrain", "daily retrain failed and was dispatched again", [
+                "- %s" % reason,
+                "- re-dispatched from the collector loop; at most three attempts a day"])
+        return
+    if action == "exhausted":
+        print("%s retrain %s" % (stamp, reason), flush=True)
+        alerts.shout("retrain", "daily retrain failed on every attempt today", [
+            "- %s" % reason,
+            "- today's model was not retrained and the collector will not try again today"])
+        return
+    print("%s retrain %s: %s" % (stamp, action, reason), flush=True)
+
+
+def record_entries():
+    """The public record as the site reads it, or None when it cannot be read."""
+    try:
+        r = client.get("/api/record")
+        if r.status_code != 200:
+            return None
+        return (r.json() or {}).get("entries") or []
+    except Exception as exc:  # noqa: BLE001
+        print("%s record unreadable: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                            type(exc).__name__), flush=True)
+        return None
+
+
+def run_alarms(heartbeat=True, results=True):
+    """Two checks that must never take the collector down with them."""
+    if heartbeat:
+        try:
+            alerts.check_heartbeats()
+        except Exception as exc:  # noqa: BLE001
+            print("%s heartbeat alarm failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                         type(exc).__name__, str(exc)[:120]), flush=True)
+    if results:
+        entries = record_entries()
+        if entries is not None:
+            try:
+                alerts.check_unsettled(entries)
+            except Exception as exc:  # noqa: BLE001
+                print("%s results alarm failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                           type(exc).__name__, str(exc)[:120]), flush=True)
 
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "once"
+# the heartbeat check runs before the first call: the first call rewrites the heartbeat, and a
+# gap would be invisible after that
+run_alarms(heartbeat=True, results=False)
 if mode == "once":
     a = call("results")
     b = call("lab")
+    run_alarms(heartbeat=False, results=True)
     sys.exit(0 if a == 200 and b == 200 else 1)
 end = time.time() + int(sys.argv[2])
 while True:
@@ -113,6 +164,8 @@ while True:
     call("results")
     if time.gmtime().tm_min % 15 < 5:
         call("lab")
+    if time.gmtime().tm_min % 30 < 5:
+        run_alarms()
     try:
         maybe_retrain()
     except Exception as exc:  # noqa: BLE001
