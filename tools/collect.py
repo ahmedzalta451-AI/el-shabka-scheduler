@@ -5,6 +5,8 @@ site exposes, with a throwaway secret. Prints only a one-line summary per call: 
 collectors handle private data and this repo's logs are public.
   python collect.py once   -> one results pass and one lab pass, then exit
   python collect.py loop N -> ping on the 5-minute grid for N seconds (lab every 15 min)
+  python collect.py backfill-dry -> today's real fotmob-backfill run list, decision printed,
+                             nothing dispatched
 
 The same loop also dispatches the daily retrain workflow once its 01:30Z slot is due and
 GitHub shows no retrain run for today, and dispatches fotmob-backfill when one of its 4-hourly
@@ -20,12 +22,23 @@ from datetime import datetime, timezone
 
 os.environ["CRON_SECRET"] = secrets.token_urlsafe(24)
 sys.path.insert(0, os.getcwd())
-quiet = io.StringIO()
-with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
-    import shabka_api
-    from fastapi.testclient import TestClient
-    client = TestClient(shabka_api.app)
 HDR = {"Authorization": "Bearer " + os.environ["CRON_SECRET"]}
+_client = [None]
+
+
+def site():
+    """The in-process client for the site's cron routes, built on first use.
+
+    Built here rather than at import time so this file can be imported without the site repo
+    and its dependencies on the path: the tests and `backfill-dry` need only the GitHub calls.
+    """
+    if _client[0] is None:
+        quiet = io.StringIO()
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            import shabka_api
+            from fastapi.testclient import TestClient
+            _client[0] = TestClient(shabka_api.app)
+    return _client[0]
 
 SCHED_REPO = "ahmedzalta451-AI/el-shabka-scheduler"
 RETRAIN_WORKFLOW = "retrain.yml"
@@ -52,7 +65,7 @@ def call(route):
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            r = client.get("/api/cron/" + route, headers=HDR,
+            r = site().get("/api/cron/" + route, headers=HDR,
                            params={"runner_sha": RUNNER_SHA} if RUNNER_SHA else None)
         try:
             body = r.json()
@@ -126,7 +139,7 @@ def maybe_retrain():
     print("%s retrain %s: %s" % (stamp, action, reason), flush=True)
 
 
-def maybe_backfill():
+def maybe_backfill(now=None, dry_run=False):
     """Dispatch fotmob-backfill when the current slot has no run of its own.
 
     That workflow has a 4-hourly cron, and GitHub drops those fires under load: on 6 December
@@ -134,33 +147,43 @@ def maybe_backfill():
     already runs every 5 minutes, so it covers the slot itself. Stateless on purpose: GitHub's
     own run list decides, so a fresh process after a handover cannot dispatch a second run for
     the same slot, and a run that is queued or in progress is left alone.
+
+    `now` and `dry_run` exist for the tests and for `python collect.py backfill-dry`: a fake
+    clock makes the decision table checkable, and a dry run reads the real run list while only
+    printing what it would do. Returns the decision it acted on (or None when it skipped).
     """
-    now = time.time()
-    if now - _backfill_checked[0] < BACKFILL_CHECK_EVERY:
-        return
-    _backfill_checked[0] = now
-    utc = datetime.now(timezone.utc)
+    utc = now or datetime.now(timezone.utc)
+    if utc.timestamp() - _backfill_checked[0] < BACKFILL_CHECK_EVERY:
+        return None
+    _backfill_checked[0] = utc.timestamp()
     runs = gh("/repos/%s/actions/workflows/%s/runs?per_page=20" % (BACKFILL_REPO, BACKFILL_WORKFLOW))
     action, reason = alerts.backfill_decision(runs.get("workflow_runs") or [], now=utc)
-    stamp = time.strftime("%H:%M:%SZ", time.gmtime())
+    stamp = utc.strftime("%H:%M:%SZ")
     if action == "dispatch":
+        if dry_run:
+            print("%s dry run: would dispatch fotmob-backfill (%s)" % (stamp, reason), flush=True)
+            return action
         gh("/repos/%s/actions/workflows/%s/dispatches" % (BACKFILL_REPO, BACKFILL_WORKFLOW),
            "POST", {"ref": "main"})
         print("%s dispatched fotmob-backfill (%s)" % (stamp, reason), flush=True)
-        return
+        return action
     if action == "exhausted":
         print("%s backfill %s" % (stamp, reason), flush=True)
+        if dry_run:
+            print("%s dry run: would shout through alerts.shout" % stamp, flush=True)
+            return action
         alerts.shout("backfill", "fotmob-backfill has no green run for this slot", [
             "- %s" % reason,
             "- the 4-hourly capture is not running and the collector will not retry this slot again"])
-        return
+        return action
     print("%s backfill %s: %s" % (stamp, action, reason), flush=True)
+    return action
 
 
 def record_entries():
     """The public record as the site reads it, or None when it cannot be read."""
     try:
-        r = client.get("/api/record")
+        r = site().get("/api/record")
         if r.status_code != 200:
             return None
         return (r.json() or {}).get("entries") or []
@@ -188,55 +211,69 @@ def run_alarms(heartbeat=True, results=True):
                                                            type(exc).__name__, str(exc)[:120]), flush=True)
 
 
-mode = sys.argv[1] if len(sys.argv) > 1 else "once"
-# the heartbeat check runs before the first call: the first call rewrites the heartbeat, and a
-# gap would be invisible after that
-run_alarms(heartbeat=True, results=False)
-if mode == "once":
-    a = call("results")
-    b = call("lab")
-    run_alarms(heartbeat=False, results=True)
-    sys.exit(0 if a == 200 and b == 200 else 1)
-end = time.time() + int(sys.argv[2])
-while True:
-    now = time.time()
-    nxt = (int(now) // 300 + 1) * 300
-    if nxt >= end:
-        break
-    time.sleep(nxt - now)
-    call("results")
-    if time.gmtime().tm_min % 15 < 5:
-        call("lab")
-    if time.gmtime().tm_min % 30 < 5:
-        run_alarms()
-    try:
-        maybe_retrain()
-    except Exception as exc:  # noqa: BLE001
-        msg = "%s retrain check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
-                                                   type(exc).__name__, str(exc)[:120])
-        print(msg, flush=True)
-        # الخطأ ده كان بيتبعت في اللوج وخلاص. لو الفحص نفسه بيفشل، مفيش ريترين بيتبعت ومحدش
-        # بيعرف، وده نفس النوع اللي قعد الصبح مستخبي: حاجة بتفشل وبتفضل ساكتة.
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    mode = argv[0] if argv else "once"
+    if mode == "backfill-dry":
+        # today's real run list, the real decision, nothing dispatched: prints what the dispatcher
+        # would do right now. Never touches the site, so it runs from any checkout.
+        print("%s backfill dry run against %s, dispatch suppressed"
+              % (time.strftime("%H:%M:%SZ", time.gmtime()), BACKFILL_WORKFLOW), flush=True)
+        maybe_backfill(dry_run=True)
+        return 0
+    # the heartbeat check runs before the first call: the first call rewrites the heartbeat, and a
+    # gap would be invisible after that
+    run_alarms(heartbeat=True, results=False)
+    if mode == "once":
+        a = call("results")
+        b = call("lab")
+        run_alarms(heartbeat=False, results=True)
+        return 0 if a == 200 and b == 200 else 1
+    end = time.time() + int(argv[1])
+    while True:
+        now = time.time()
+        nxt = (int(now) // 300 + 1) * 300
+        if nxt >= end:
+            break
+        time.sleep(nxt - now)
+        call("results")
+        if time.gmtime().tm_min % 15 < 5:
+            call("lab")
+        if time.gmtime().tm_min % 30 < 5:
+            run_alarms()
         try:
-            alerts.shout("retrain", "the retrain check itself is failing", [
-                "- " + msg,
-                "- يعني الريترين اليومي مش اتبعت، أو حالته مش مقروءة من جيتهاب",
-                "- الإنذار ده هيفضل يتكرر لحد ما نداء جيتهاب ينجح"])
-        except Exception as shout_exc:  # noqa: BLE001 - الإنذار نفسه مايوقعش الكوليكتور
-            print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
-                                                             type(shout_exc).__name__), flush=True)
-    try:
-        maybe_backfill()
-    except Exception as exc:  # noqa: BLE001
-        msg = "%s backfill check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
-                                                    type(exc).__name__, str(exc)[:120])
-        print(msg, flush=True)
-        # same reasoning as the retrain check above: a check that keeps failing silently means
-        # nothing is watching the backfill at all, which is how 6 December's lost fires went unseen
+            maybe_retrain()
+        except Exception as exc:  # noqa: BLE001
+            msg = "%s retrain check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                       type(exc).__name__, str(exc)[:120])
+            print(msg, flush=True)
+            # الخطأ ده كان بيتبعت في اللوج وخلاص. لو الفحص نفسه بيفشل، مفيش ريترين بيتبعت ومحدش
+            # بيعرف، وده نفس النوع اللي قعد الصبح مستخبي: حاجة بتفشل وبتفضل ساكتة.
+            try:
+                alerts.shout("retrain", "the retrain check itself is failing", [
+                    "- " + msg,
+                    "- يعني الريترين اليومي مش اتبعت، أو حالته مش مقروءة من جيتهاب",
+                    "- الإنذار ده هيفضل يتكرر لحد ما نداء جيتهاب ينجح"])
+            except Exception as shout_exc:  # noqa: BLE001 - الإنذار نفسه مايوقعش الكوليكتور
+                print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                                 type(shout_exc).__name__), flush=True)
         try:
-            alerts.shout("backfill", "the backfill check itself is failing", [
-                "- " + msg,
-                "- يعني مفيش حاجة بتتابع الـbackfill، والـslots الضايعة مش هتتعوّض"])
-        except Exception as shout_exc:  # noqa: BLE001
-            print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
-                                                             type(shout_exc).__name__), flush=True)
+            maybe_backfill()
+        except Exception as exc:  # noqa: BLE001
+            msg = "%s backfill check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                        type(exc).__name__, str(exc)[:120])
+            print(msg, flush=True)
+            # same reasoning as the retrain check above: a check that keeps failing silently means
+            # nothing is watching the backfill at all, which is how 6 December's lost fires went unseen
+            try:
+                alerts.shout("backfill", "the backfill check itself is failing", [
+                    "- " + msg,
+                    "- يعني مفيش حاجة بتتابع الـbackfill، والـslots الضايعة مش هتتعوّض"])
+            except Exception as shout_exc:  # noqa: BLE001
+                print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                                 type(shout_exc).__name__), flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

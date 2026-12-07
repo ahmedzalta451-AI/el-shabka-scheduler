@@ -1,0 +1,25 @@
+# The collector's decisions (which slot is due, whether to dispatch, when to shout) are the part
+# of this repo that runs unwatched. They are pure functions on a run list, so they are unit-tested
+# here on every push: stdlib only, no secrets, no network.
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests
+  cancel-in-progress: true
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v

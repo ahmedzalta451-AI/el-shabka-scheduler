@@ -373,19 +373,21 @@ def backfill_decision(runs, now=None, slots=BACKFILL_SLOTS_UTC, minute=BACKFILL_
     """What the collector should do about the current backfill slot, given GitHub's run list.
 
     Returns (action, reason): "dispatch", "wait", "skip" or "exhausted". Nothing is dispatched
-    while a run is queued or in progress, and a green run for the slot means no action, so a
-    slow run is never doubled up.
+    while any run is queued or in progress, not only one created after the slot: a run from the
+    previous slot can still be running (or still waiting behind the concurrency group), and
+    dispatching on top of it would only queue a second copy. A green run for the slot means no
+    action, so a slow run is never doubled up.
     """
     now = now or _now()
     slot = backfill_slot(now, slots, minute)
     stamp = slot.strftime("%H:%MZ")
-    todays = [r for r in runs or [] if (_created(r) or slot) >= slot]
-    if not todays:
-        return "dispatch", "no run for the %s slot" % stamp
-    live = [r for r in todays
+    live = [r for r in runs or []
             if r.get("status") in ("queued", "in_progress", "pending", "requested", "waiting")]
     if live:
         return "wait", "run %s is %s" % (live[0].get("id", "?"), live[0]["status"])
+    todays = [r for r in runs or [] if (_created(r) or slot) >= slot]
+    if not todays:
+        return "dispatch", "no run for the %s slot" % stamp
     if any(r.get("conclusion") == "success" for r in todays):
         return "skip", "the %s slot already has a green run" % stamp
     if len(todays) >= max_attempts:
