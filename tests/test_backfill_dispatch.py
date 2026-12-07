@@ -5,9 +5,12 @@ names, plus the dispatch itself and the alarm that fires when a slot ends with t
 
   python3 -m unittest discover -s tests -v
 """
+import base64
+import json
 import os
 import sys
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +21,13 @@ import collect  # noqa: E402
 
 UTC = timezone.utc
 CLOCK = datetime(2026, 12, 7, 16, 27, tzinfo=UTC)   # ten minutes past the 16:17Z slot
+
+# a stand-in for tools/backfill_leagues.py in the lab repo: two leagues, two seasons
+SCRIPT = """LEAGUES = {"47": "premier-league", "87": "laliga"}
+SEASONS = ["2022/2023", "2023/2024"]
+"""
+ALL_DONE = json.dumps({"done": ["premier-league:2022/2023", "premier-league:2023/2024",
+                                "laliga:2022/2023", "laliga:2023/2024"]})
 
 
 def run(run_id, created, status="completed", conclusion="success", event="schedule"):
@@ -110,6 +120,7 @@ class DispatcherTests(unittest.TestCase):
         self.calls = []
         self.shouts = []
         self.printed = []
+        self.files = {}          # path -> text, as the lab repo's contents API would serve it
         self._gh = collect.gh
         self._shout = alerts.shout
         self._print = getattr(collect, "print", None)
@@ -118,6 +129,12 @@ class DispatcherTests(unittest.TestCase):
             self.calls.append((method, path, body))
             if path.endswith("/runs?per_page=20"):
                 return {"workflow_runs": list(self.runs)}
+            if "/contents/" in path:
+                rel = path.split("/contents/", 1)[1].split("?")[0]
+                if rel not in self.files:
+                    raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+                return {"content": base64.b64encode(self.files[rel].encode()).decode(),
+                        "encoding": "base64"}
             return {}
 
         self.fake_gh = fake_gh
@@ -190,6 +207,91 @@ class DispatcherTests(unittest.TestCase):
         collect.gh = self.fake_gh
         self.assertIsNone(collect.maybe_backfill(now=CLOCK.replace(minute=32)))  # cached
         self.assertEqual(collect.maybe_backfill(now=CLOCK.replace(minute=37)), "dispatch")
+
+
+class GateTests(unittest.TestCase):
+    """The completeness gate: nothing runs while every league-season is captured."""
+
+    def test_expected_leagues_and_seasons_come_from_the_script(self):
+        self.assertEqual(alerts.backfill_expected(SCRIPT),
+                         ["premier-league:2022/2023", "premier-league:2023/2024",
+                          "laliga:2022/2023", "laliga:2023/2024"])
+
+    def test_expected_is_none_when_the_script_cannot_be_read(self):
+        self.assertIsNone(alerts.backfill_expected(""))
+        self.assertIsNone(alerts.backfill_expected("this is not python("))
+        self.assertIsNone(alerts.backfill_expected("LEAGUES = {}"))
+
+    def test_everything_done_is_finished(self):
+        finished, why = alerts.backfill_complete(ALL_DONE, alerts.backfill_expected(SCRIPT))
+        self.assertTrue(finished)
+        self.assertIn("4 of 4", why)
+
+    def test_a_missing_season_is_not_finished(self):
+        state = json.dumps({"done": ["premier-league:2022/2023"]})
+        finished, why = alerts.backfill_complete(state, alerts.backfill_expected(SCRIPT))
+        self.assertFalse(finished)
+        self.assertIn("3 of 4", why)
+
+    def test_a_new_season_in_the_script_reopens_the_backfill(self):
+        script = SCRIPT.replace('"2023/2024"]', '"2023/2024", "2026/2027"]')
+        finished, why = alerts.backfill_complete(ALL_DONE, alerts.backfill_expected(script))
+        self.assertFalse(finished)
+        self.assertIn("2 of 6", why)
+
+    def test_an_unreadable_or_missing_state_is_not_finished(self):
+        expected = alerts.backfill_expected(SCRIPT)
+        for state in (None, "", "not json"):
+            finished, why = alerts.backfill_complete(state, expected)
+            self.assertFalse(finished, state)
+            self.assertIn("could not be read", why)
+        # readable but not the shape we expect: still not finished, still fails open
+        for state in ("[]", '{"done": "premier-league:2022/2023"}', '{"done": []}'):
+            finished, why = alerts.backfill_complete(state, expected)
+            self.assertFalse(finished, state)
+            self.assertIn("league-seasons left", why)
+
+    def test_an_unreadable_script_is_not_finished(self):
+        finished, why = alerts.backfill_complete(ALL_DONE, None)
+        self.assertFalse(finished)
+        self.assertIn("could not be read", why)
+
+
+class GateInDispatcherTests(DispatcherTests):
+    """The gate as the collector actually meets it, with the state and script files served."""
+
+    def test_complete_state_does_nothing_and_says_why(self):
+        self.files = {alerts.BACKFILL_SCRIPT_PATH: SCRIPT,
+                      alerts.BACKFILL_STATE_PATH: ALL_DONE}
+        self.assertEqual(collect.maybe_backfill(now=CLOCK), "complete")
+        self.assertEqual(self.dispatches(), [])
+        self.assertEqual(self.shouts, [])
+        self.assertEqual(len(self.printed), 1)
+        self.assertIn("backfill complete", self.printed[0])
+        self.assertIn("every league-season is done (4 of 4)", self.printed[0])
+        # the run list is not even read: nothing about slots matters while the work is finished
+        self.assertEqual([c for c in self.calls if c[1].endswith("/runs?per_page=20")], [])
+
+    def test_a_missing_state_file_still_dispatches(self):
+        # the failure mode that matters: no state, so assume the work is not done
+        self.files = {alerts.BACKFILL_SCRIPT_PATH: SCRIPT}
+        self.assertEqual(collect.maybe_backfill(now=CLOCK), "dispatch")
+        self.assertEqual(len(self.dispatches()), 1)
+        self.assertIn("could not be read", self.printed[0])
+
+    def test_an_unparseable_script_still_dispatches(self):
+        self.files = {alerts.BACKFILL_SCRIPT_PATH: "oops(", alerts.BACKFILL_STATE_PATH: ALL_DONE}
+        self.assertEqual(collect.maybe_backfill(now=CLOCK), "dispatch")
+        self.assertEqual(len(self.dispatches()), 1)
+
+    def test_a_green_run_line_is_told_apart_from_the_gate(self):
+        self.files = {alerts.BACKFILL_SCRIPT_PATH: SCRIPT,
+                      alerts.BACKFILL_STATE_PATH: json.dumps({"done": ["premier-league:2022/2023"]})}
+        self.runs = [run(1, "2026-12-07T16:18:00Z")]
+        self.assertEqual(collect.maybe_backfill(now=CLOCK), "skip")
+        self.assertIn("backfill skip", self.printed[0])
+        self.assertIn("3 of 4 league-seasons left", self.printed[0])
+        self.assertNotIn("backfill complete", self.printed[0])
 
 
 class ShoutOnceTests(unittest.TestCase):

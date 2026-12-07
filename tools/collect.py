@@ -17,7 +17,7 @@ Three things used to fail silently and are now alarms (see alerts.py): a collect
 that stops, a retrain that fails (it used to count as "handled today" and cost a whole day),
 and a fixture that kicked off hours ago with no result.
 """
-import io, os, sys, time, json, secrets, contextlib, urllib.request
+import base64, io, os, sys, time, json, secrets, contextlib, urllib.error, urllib.request
 from datetime import datetime, timezone
 
 os.environ["CRON_SECRET"] = secrets.token_urlsafe(24)
@@ -139,6 +139,21 @@ def maybe_retrain():
     print("%s retrain %s: %s" % (stamp, action, reason), flush=True)
 
 
+def gh_file(path):
+    """A text file from the lab repo's main, or None when it is not there or not readable."""
+    try:
+        d = gh("/repos/%s/contents/%s?ref=main" % (BACKFILL_REPO, path))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    raw = (d or {}).get("content") or ""
+    try:
+        return base64.b64decode(raw).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
 def maybe_backfill(now=None, dry_run=False):
     """Dispatch fotmob-backfill when the current slot has no run of its own.
 
@@ -148,35 +163,48 @@ def maybe_backfill(now=None, dry_run=False):
     own run list decides, so a fresh process after a handover cannot dispatch a second run for
     the same slot, and a run that is queued or in progress is left alone.
 
+    The gate in front of that: while the backfill's own state file says every league-season the
+    script knows about is done, this does nothing at all and says so. The workflow's cron is off
+    for exactly that reason, so the dispatcher is what brings the backfill back when a new
+    league-season appears in tools/backfill_leagues.py - and anything unreadable counts as "not
+    finished", so a missing or broken state file dispatches instead of going quiet forever.
+
     `now` and `dry_run` exist for the tests and for `python collect.py backfill-dry`: a fake
-    clock makes the decision table checkable, and a dry run reads the real run list while only
-    printing what it would do. Returns the decision it acted on (or None when it skipped).
+    clock makes the decision table checkable, and a dry run reads the real state and run list
+    while only printing what it would do. Returns the decision it acted on (or None when the
+    ten-minute cache skipped this check).
     """
     utc = now or datetime.now(timezone.utc)
     if utc.timestamp() - _backfill_checked[0] < BACKFILL_CHECK_EVERY:
         return None
     _backfill_checked[0] = utc.timestamp()
+    stamp = utc.strftime("%H:%M:%SZ")
+    expected = alerts.backfill_expected(gh_file(alerts.BACKFILL_SCRIPT_PATH) or "")
+    finished, why = alerts.backfill_complete(gh_file(alerts.BACKFILL_STATE_PATH), expected)
+    if finished:
+        print("%s backfill complete: %s, nothing dispatched" % (stamp, why), flush=True)
+        return "complete"
     runs = gh("/repos/%s/actions/workflows/%s/runs?per_page=20" % (BACKFILL_REPO, BACKFILL_WORKFLOW))
     action, reason = alerts.backfill_decision(runs.get("workflow_runs") or [], now=utc)
-    stamp = utc.strftime("%H:%M:%SZ")
     if action == "dispatch":
         if dry_run:
-            print("%s dry run: would dispatch fotmob-backfill (%s)" % (stamp, reason), flush=True)
+            print("%s dry run: would dispatch fotmob-backfill (%s; %s)" % (stamp, reason, why), flush=True)
             return action
         gh("/repos/%s/actions/workflows/%s/dispatches" % (BACKFILL_REPO, BACKFILL_WORKFLOW),
            "POST", {"ref": "main"})
-        print("%s dispatched fotmob-backfill (%s)" % (stamp, reason), flush=True)
+        print("%s dispatched fotmob-backfill (%s; %s)" % (stamp, reason, why), flush=True)
         return action
     if action == "exhausted":
-        print("%s backfill %s" % (stamp, reason), flush=True)
+        print("%s backfill %s (%s)" % (stamp, reason, why), flush=True)
         if dry_run:
             print("%s dry run: would shout through alerts.shout" % stamp, flush=True)
             return action
         alerts.shout("backfill", "fotmob-backfill has no green run for this slot", [
             "- %s" % reason,
+            "- %s" % why,
             "- the 4-hourly capture is not running and the collector will not retry this slot again"])
         return action
-    print("%s backfill %s: %s" % (stamp, action, reason), flush=True)
+    print("%s backfill %s: %s (%s)" % (stamp, action, reason, why), flush=True)
     return action
 
 

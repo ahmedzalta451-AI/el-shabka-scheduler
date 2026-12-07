@@ -16,6 +16,7 @@ The three:
   python alerts.py selftest   fire all three with injected inputs, print what happened, close
                               the test issues again
 """
+import ast
 import base64
 import json
 import os
@@ -356,6 +357,67 @@ def _created(run):
         return datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+BACKFILL_STATE_PATH = "data_private/fotmob/_backfill_all_state.json"
+BACKFILL_SCRIPT_PATH = "tools/backfill_leagues.py"
+
+
+def backfill_expected(script_text):
+    """Every league-season the backfill script knows about, in the keys its state file uses.
+
+    Read from the script's own LEAGUES and SEASONS constants instead of a count kept here, so
+    adding a season to the script is what brings the backfill back on its own: one list, in one
+    place. None when it cannot be read, which the caller treats as "not finished" - see
+    backfill_complete for why that direction is the safe one.
+    """
+    try:
+        tree = ast.parse(script_text or "")
+    except SyntaxError:
+        return None
+    leagues, seasons = None, None
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except ValueError:
+            continue
+        if target.id == "LEAGUES":
+            leagues = value
+        elif target.id == "SEASONS":
+            seasons = value
+    if not isinstance(leagues, dict) or not isinstance(seasons, list) or not leagues or not seasons:
+        return None
+    slugs = [s for s in leagues.values() if isinstance(s, str)]
+    seasons = [s for s in seasons if isinstance(s, str)]
+    if not slugs or not seasons:
+        return None
+    return ["%s:%s" % (slug, season) for slug in slugs for season in seasons]
+
+
+def backfill_complete(state_text, expected):
+    """(finished, reason) from the backfill's state file and the league-season list.
+
+    Everything unreadable counts as NOT finished, on purpose: a needless dispatch costs one
+    short run that captures nothing new, while wrongly deciding "finished" is how a new season
+    silently never gets captured. So a missing state file, an unreadable one, or a script this
+    cannot parse all fall through to the normal slot decision, which dispatches.
+    """
+    if not expected:
+        return False, "the league-season list could not be read, so nothing is assumed finished"
+    try:
+        done = set((json.loads(state_text or "") or {}).get("done") or [])
+    except (ValueError, AttributeError):
+        return False, "the backfill state file could not be read, so nothing is assumed finished"
+    left = [key for key in expected if key not in done]
+    if not left:
+        return True, "every league-season is done (%d of %d)" % (len(expected), len(expected))
+    shown = ", ".join(left[:4]) + (", ..." if len(left) > 4 else "")
+    return False, "%d of %d league-seasons left: %s" % (len(left), len(expected), shown)
 
 
 def backfill_slot(now=None, slots=BACKFILL_SLOTS_UTC, minute=BACKFILL_MINUTE):
