@@ -39,7 +39,11 @@ jobs:
       - name: Retrain and push
         env:
           GH_TOKEN: ${{ secrets.GH_COMMIT_TOKEN }}
+        # pipefail مقصود: retrain.py بيخرج بكود ٢ لما الـpush يترفض. من غير pipefail الـtail
+        # بيبلع الكود والرن يبان أخضر وهو مش ناشر حاجة، وده حصل فعلاً ٧ ديسمبر ٢٠٢٦: الشجرة
+        # كانت وسخة (كاش season_matches.json) فالـrebase فشل والـpush اترفض والرن طلع أخضر.
         run: |
+          set -o pipefail
           git config user.name "El Shabka"
           git config user.email "ahmedzalta451@gmail.com"
           python scripts/retrain.py --push 2>&1 | tail -40
