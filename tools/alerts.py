@@ -19,11 +19,12 @@ The three:
 import base64
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 LAB_REPO = "ahmedzalta451-AI/el-shabka-lab"
 ALARM_TITLE_PREFIX = "[alarm]"
@@ -174,11 +175,44 @@ def close_test_issue(url):
     api("/repos/%s/issues/%s" % (LAB_REPO, number), "PATCH", {"state": "closed", "state_reason": "completed"})
 
 
+def clear_alarm(kind, match, note=""):
+    """Close the open alarm issue whose condition has gone away.
+
+    An alarm left open after the problem is fixed teaches people to ignore alarms, which is
+    how a real one sat unnoticed for hours on 6 December. `match` is given the title without
+    the "[alarm] " prefix, because some titles carry a count that changes between firings.
+    Returns the issue numbers it closed; never raises, the collector must keep going.
+    """
+    closed = []
+    try:
+        for issue in api("/repos/%s/issues?state=open&per_page=100" % LAB_REPO):
+            if "pull_request" in issue:
+                continue
+            title = issue.get("title") or ""
+            if not title.startswith(ALARM_TITLE_PREFIX + " "):
+                continue
+            if not match(title[len(ALARM_TITLE_PREFIX) + 1:]):
+                continue
+            api("/repos/%s/issues/%s/comments" % (LAB_REPO, issue["number"]), "POST",
+                {"body": "Cleared %s: the condition this alarm was opened for is gone now.%s"
+                         % (_stamp(), (" " + note) if note else "")})
+            api("/repos/%s/issues/%s" % (LAB_REPO, issue["number"]), "PATCH",
+                {"state": "closed", "state_reason": "completed"})
+            closed.append(issue["number"])
+    except Exception as exc:  # noqa: BLE001 - closing must never stop the collector
+        print("ALARM %s could not be cleared: %s: %s" % (kind, type(exc).__name__, str(exc)[:120]), flush=True)
+        return closed
+    for number in closed:
+        print("ALARM %s cleared (closed issue #%s)" % (kind, number), flush=True)
+    return closed
+
+
 # ------------------------------------------------------------------ checks
 
 def check_heartbeats(now=None):
     stale = heartbeat_alarm(now=now)
     if not stale:
+        clear_alarm("heartbeat", lambda t: t == "collector heartbeat stopped")
         return None
     lines = []
     for job, age, last in stale:
@@ -192,9 +226,14 @@ def check_heartbeats(now=None):
     return shout("heartbeat", "collector heartbeat stopped", lines)
 
 
+UNSETTLED_TITLE_RE = re.compile(r"^\d+ fixture\(s\) finished with no result$")
+
+
 def check_unsettled(entries, now=None):
     late = unsettled(entries, now=now)
     if not late:
+        # the count is in the title, so match the shape rather than the exact number
+        clear_alarm("unsettled", lambda t: bool(UNSETTLED_TITLE_RE.match(t)))
         return None
     lines = ["%d fixture(s) kicked off more than %d hours ago and still have no result:"
              % (len(late), UNSETTLED_GRACE_HOURS), ""]
@@ -256,6 +295,25 @@ def _selftest():
     if url:
         close_test_issue(url)
         print("  closed:", url)
+    print("== backfill: decision table (fake clock, fake run lists)")
+    clock = datetime(2026, 12, 6, 12, 40, tzinfo=timezone.utc)   # due slot is 12:17Z
+    for runs, label in [
+        ([], "no run for the slot -> dispatch"),
+        ([{"id": 1, "status": "in_progress", "conclusion": None, "created_at": "2026-12-06T12:18:00Z"}],
+         "run in progress -> wait"),
+        ([{"id": 1, "status": "completed", "conclusion": "success", "created_at": "2026-12-06T12:18:00Z"}],
+         "green run -> skip"),
+        ([{"id": 1, "status": "completed", "conclusion": "failure", "created_at": "2026-12-06T12:18:00Z"}],
+         "one failed run -> retry once"),
+        ([{"id": 1, "status": "completed", "conclusion": "failure", "created_at": "2026-12-06T12:18:00Z"},
+          {"id": 2, "status": "completed", "conclusion": "cancelled", "created_at": "2026-12-06T12:24:00Z"}],
+         "two failed runs -> shout, no third try"),
+        ([{"id": 9, "status": "completed", "conclusion": "success", "created_at": "2026-12-06T08:20:00Z"}],
+         "earlier slot's run only -> dispatch"),
+    ]:
+        print("  %-38s %s" % (label, backfill_decision(runs, now=clock)))
+    print("  slot for 03:10Z is %s (previous day, before the first fire)"
+          % backfill_slot(datetime(2026, 12, 6, 3, 10, tzinfo=timezone.utc)).strftime("%Y-%m-%d %H:%MZ"))
     print("selftest done")
 
 
@@ -280,6 +338,59 @@ def retrain_decision(runs, now=None, max_attempts=3, slot_hour=1, slot_minute=30
     if len(todays) >= max_attempts:
         return "exhausted", "%d attempts today, all unsuccessful" % len(todays)
     return "dispatch", "attempt %d failed (%s), retrying" % (len(todays), todays[0].get("conclusion"))
+
+
+# ------------------------------------------------------------------ backfill dispatcher
+
+# fotmob-backfill has its own 4-hourly cron, and GitHub drops those fires under load: on
+# 6 December the 04:17Z and 12:17Z fires never happened, so the backfill lost eight hours.
+# This loop already runs every 5 minutes, so it dispatches a run itself when a slot has none.
+BACKFILL_SLOTS_UTC = (0, 4, 8, 12, 16, 20)
+BACKFILL_MINUTE = 17
+BACKFILL_MAX_ATTEMPTS = 2      # the cron's own run, then one retry from here
+
+
+def _created(run):
+    raw = (run or {}).get("created_at") or ""
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def backfill_slot(now=None, slots=BACKFILL_SLOTS_UTC, minute=BACKFILL_MINUTE):
+    """The most recent backfill slot that is already due, in UTC."""
+    now = now or _now()
+    today = [now.replace(hour=h, minute=minute, second=0, microsecond=0) for h in slots]
+    due = [d for d in today if d <= now]
+    if due:
+        return max(due)
+    return max(today) - timedelta(days=1)
+
+
+def backfill_decision(runs, now=None, slots=BACKFILL_SLOTS_UTC, minute=BACKFILL_MINUTE,
+                      max_attempts=BACKFILL_MAX_ATTEMPTS):
+    """What the collector should do about the current backfill slot, given GitHub's run list.
+
+    Returns (action, reason): "dispatch", "wait", "skip" or "exhausted". Nothing is dispatched
+    while a run is queued or in progress, and a green run for the slot means no action, so a
+    slow run is never doubled up.
+    """
+    now = now or _now()
+    slot = backfill_slot(now, slots, minute)
+    stamp = slot.strftime("%H:%MZ")
+    todays = [r for r in runs or [] if (_created(r) or slot) >= slot]
+    if not todays:
+        return "dispatch", "no run for the %s slot" % stamp
+    live = [r for r in todays
+            if r.get("status") in ("queued", "in_progress", "pending", "requested", "waiting")]
+    if live:
+        return "wait", "run %s is %s" % (live[0].get("id", "?"), live[0]["status"])
+    if any(r.get("conclusion") == "success" for r in todays):
+        return "skip", "the %s slot already has a green run" % stamp
+    if len(todays) >= max_attempts:
+        return "exhausted", "%d attempt(s) for the %s slot, none green" % (len(todays), stamp)
+    return "dispatch", "the %s slot run ended %s, retrying once" % (stamp, todays[0].get("conclusion"))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ collectors handle private data and this repo's logs are public.
   python collect.py loop N -> ping on the 5-minute grid for N seconds (lab every 15 min)
 
 The same loop also dispatches the daily retrain workflow once its 01:30Z slot is due and
-GitHub shows no retrain run for today. A once-a-day cron can be dropped under load with no
+GitHub shows no retrain run for today, and dispatches fotmob-backfill when one of its 4-hourly
+slots has no run of its own. A once-a-day cron can be dropped under load with no
 retry, and this loop already runs every 5 minutes, so the retrain is driven from here.
 
 Three things used to fail silently and are now alarms (see alerts.py): a collector heartbeat
@@ -31,6 +32,11 @@ RETRAIN_WORKFLOW = "retrain.yml"
 RETRAIN_SLOT_UTC = (1, 30)  # daily retrain slot, UTC
 RETRAIN_CHECK_EVERY = 600  # seconds between checks inside one process
 _retrain_checked = [0.0]
+
+BACKFILL_REPO = "ahmedzalta451-AI/el-shabka-lab"
+BACKFILL_WORKFLOW = "fotmob-backfill.yml"
+BACKFILL_CHECK_EVERY = 600
+_backfill_checked = [0.0]
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts  # noqa: E402 - lives next to this script
@@ -120,6 +126,37 @@ def maybe_retrain():
     print("%s retrain %s: %s" % (stamp, action, reason), flush=True)
 
 
+def maybe_backfill():
+    """Dispatch fotmob-backfill when the current slot has no run of its own.
+
+    That workflow has a 4-hourly cron, and GitHub drops those fires under load: on 6 December
+    the 04:17Z and 12:17Z fires never happened, which is eight hours of no capture. This loop
+    already runs every 5 minutes, so it covers the slot itself. Stateless on purpose: GitHub's
+    own run list decides, so a fresh process after a handover cannot dispatch a second run for
+    the same slot, and a run that is queued or in progress is left alone.
+    """
+    now = time.time()
+    if now - _backfill_checked[0] < BACKFILL_CHECK_EVERY:
+        return
+    _backfill_checked[0] = now
+    utc = datetime.now(timezone.utc)
+    runs = gh("/repos/%s/actions/workflows/%s/runs?per_page=20" % (BACKFILL_REPO, BACKFILL_WORKFLOW))
+    action, reason = alerts.backfill_decision(runs.get("workflow_runs") or [], now=utc)
+    stamp = time.strftime("%H:%M:%SZ", time.gmtime())
+    if action == "dispatch":
+        gh("/repos/%s/actions/workflows/%s/dispatches" % (BACKFILL_REPO, BACKFILL_WORKFLOW),
+           "POST", {"ref": "main"})
+        print("%s dispatched fotmob-backfill (%s)" % (stamp, reason), flush=True)
+        return
+    if action == "exhausted":
+        print("%s backfill %s" % (stamp, reason), flush=True)
+        alerts.shout("backfill", "fotmob-backfill has no green run for this slot", [
+            "- %s" % reason,
+            "- the 4-hourly capture is not running and the collector will not retry this slot again"])
+        return
+    print("%s backfill %s: %s" % (stamp, action, reason), flush=True)
+
+
 def record_entries():
     """The public record as the site reads it, or None when it cannot be read."""
     try:
@@ -186,5 +223,20 @@ while True:
                 "- يعني الريترين اليومي مش اتبعت، أو حالته مش مقروءة من جيتهاب",
                 "- الإنذار ده هيفضل يتكرر لحد ما نداء جيتهاب ينجح"])
         except Exception as shout_exc:  # noqa: BLE001 - الإنذار نفسه مايوقعش الكوليكتور
+            print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                             type(shout_exc).__name__), flush=True)
+    try:
+        maybe_backfill()
+    except Exception as exc:  # noqa: BLE001
+        msg = "%s backfill check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                    type(exc).__name__, str(exc)[:120])
+        print(msg, flush=True)
+        # same reasoning as the retrain check above: a check that keeps failing silently means
+        # nothing is watching the backfill at all, which is how 6 December's lost fires went unseen
+        try:
+            alerts.shout("backfill", "the backfill check itself is failing", [
+                "- " + msg,
+                "- يعني مفيش حاجة بتتابع الـbackfill، والـslots الضايعة مش هتتعوّض"])
+        except Exception as shout_exc:  # noqa: BLE001
             print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
                                                              type(shout_exc).__name__), flush=True)
