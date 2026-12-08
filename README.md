@@ -44,3 +44,15 @@ Proof, in this order:
 
 The dry run reads today's real state file, script and run list, and prints the decision it would
 act on. It never dispatches, so it is safe to run at any time.
+
+## The lab tick dispatcher
+
+`lab-tick` in the lab repo is the one schedule there that has to land: it reads each collector's
+last run and dispatches the ones whose cadence has expired. GitHub's own crons on that repo do not
+carry it — a 02:25Z slot ran at 13:25Z on 8 December, and the workflows added that morning never ran
+at their first slot at all. This loop already runs every five minutes, so it pokes the tick when the
+tick's own newest run is older than its hourly cadence (`tick_decision`, unit-tested in
+`tests/test_tick_dispatch.py`). Stateless, like the backfill dispatcher: the run list is the memory,
+so a handover cannot double-dispatch, and an unreadable list counts as due.
+
+`python tools/collect.py tick-dry` prints the decision without dispatching.

@@ -51,6 +51,12 @@ BACKFILL_WORKFLOW = "fotmob-backfill.yml"
 BACKFILL_CHECK_EVERY = 600
 _backfill_checked = [0.0]
 
+TICK_REPO = "ahmedzalta451-AI/el-shabka-lab"
+TICK_WORKFLOW = "lab-tick.yml"
+TICK_CADENCE_MIN = 60          # lab-tick's own hourly schedule
+TICK_CHECK_EVERY = 600
+_tick_checked = [0.0]
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts  # noqa: E402 - lives next to this script
 
@@ -154,6 +160,58 @@ def gh_file(path):
         return None
 
 
+def tick_decision(runs, now=None, cadence_min=TICK_CADENCE_MIN):
+    """Whether lab-tick needs a dispatch: only when its newest run is older than its cadence.
+
+    Stateless on purpose, like the backfill dispatcher: GitHub's own run list is the memory, so a
+    fresh process after a handover cannot dispatch a second tick for the same hour. A queued or
+    running tick counts as fresh. An unreadable list counts as due, because one extra tick costs a
+    short run that dispatches nothing, while a missed one costs an hour of no collection at all.
+    """
+    utc = now or datetime.now(timezone.utc)
+    if runs is None:
+        return "dispatch", "the run list could not be read"
+    newest = None
+    for r in runs:
+        try:
+            t = datetime.strptime(r.get("created_at") or "", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if newest is None or t > newest:
+            newest = t
+    if newest is None:
+        return "dispatch", "no run of its own has ever been recorded"
+    age = (utc - newest).total_seconds() / 60.0
+    if age >= cadence_min:
+        return "dispatch", "newest run is %.0f minutes old, cadence is %d" % (age, cadence_min)
+    return "wait", "newest run is %.0f minutes old" % age
+
+
+def maybe_tick(now=None, dry_run=False):
+    """Dispatch lab-tick, the one schedule in the lab repo that has to land.
+
+    GitHub's own crons on that repo arrive hours late (a 02:25Z slot ran at 13:25Z, and the
+    workflows added on the morning of 8 Dec never ran at their first slot), so the collectors
+    cannot depend on them. This loop already runs every five minutes, so it keeps the tick moving:
+    the tick then dispatches whichever collector is due, from its own cadence table.
+    """
+    utc = now or datetime.now(timezone.utc)
+    try:
+        runs = gh("/repos/%s/actions/workflows/%s/runs?per_page=5" % (TICK_REPO, TICK_WORKFLOW)).get("workflow_runs") or []
+    except Exception:  # noqa: BLE001 - unreadable is treated as due, see tick_decision
+        runs = None
+    action, reason = tick_decision(runs, now=utc)
+    stamp = time.strftime("%H:%M:%SZ", time.gmtime())
+    if action != "dispatch":
+        print("%s tick: %s" % (stamp, reason), flush=True)
+        return
+    if dry_run:
+        print("%s dry run: would dispatch lab-tick (%s)" % (stamp, reason), flush=True)
+        return
+    gh("/repos/%s/actions/workflows/%s/dispatches" % (TICK_REPO, TICK_WORKFLOW), "POST", {"ref": "main"})
+    print("%s dispatched lab-tick (%s)" % (stamp, reason), flush=True)
+
+
 def maybe_backfill(now=None, dry_run=False):
     """Dispatch fotmob-backfill when the current slot has no run of its own.
 
@@ -243,6 +301,11 @@ def run_alarms(heartbeat=True, results=True):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = argv[0] if argv else "once"
+    if mode == "tick-dry":
+        print("%s tick dry run against %s, dispatch suppressed"
+              % (time.strftime("%H:%M:%SZ", time.gmtime()), TICK_WORKFLOW), flush=True)
+        maybe_tick(dry_run=True)
+        return 0
     if mode == "backfill-dry":
         # today's real run list, the real decision, nothing dispatched: prints what the dispatcher
         # would do right now. Never touches the site, so it runs from any checkout.
@@ -286,6 +349,13 @@ def main(argv=None):
             except Exception as shout_exc:  # noqa: BLE001 - الإنذار نفسه مايوقعش الكوليكتور
                 print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
                                                                  type(shout_exc).__name__), flush=True)
+        if now - _tick_checked[0] >= TICK_CHECK_EVERY:
+            _tick_checked[0] = now
+            try:
+                maybe_tick()
+            except Exception as exc:  # noqa: BLE001 - a failed tick check must not stop the loop
+                print("%s tick check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                        type(exc).__name__, str(exc)[:120]), flush=True)
         try:
             maybe_backfill()
         except Exception as exc:  # noqa: BLE001
