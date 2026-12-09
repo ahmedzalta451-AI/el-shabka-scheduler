@@ -1,5 +1,5 @@
 # el-shabka-scheduler
-Pings the El Shabka site's secret-guarded cron endpoints on a 30-minute grid. No data or secrets live here; the secret is a GitHub Actions secret.
+Pings the El Shabka site's secret-guarded cron endpoints on a 5-minute grid. No data or secrets live here; the secret is a GitHub Actions secret.
 
 ## Changing a scheduled job: one step, not two
 
@@ -15,7 +15,7 @@ removes the old trigger - or keep both until one of them is observed doing the j
 
 `fotmob-backfill` in the lab repo used to carry its own 4-hourly cron (`17 */4 * * *`), and GitHub
 drops those fires under load: on 6 December the 04:17Z and 12:17Z fires never happened, which is
-eight hours of no capture. `tools/collect.py` already runs on a 30-minute grid, so it dispatches the
+eight hours of no capture. `tools/collect.py` already runs on a 5-minute grid, so it dispatches the
 slot itself.
 
 The check runs in this order:
@@ -50,7 +50,7 @@ act on. It never dispatches, so it is safe to run at any time.
 `lab-tick` in the lab repo is the one schedule there that has to land: it reads each collector's
 last run and dispatches the ones whose cadence has expired. GitHub's own crons on that repo do not
 carry it — a 02:25Z slot ran at 13:25Z on 8 December, and the workflows added that morning never ran
-at their first slot at all. This loop already runs every thirty minutes, so it pokes the tick when the
+at their first slot at all. This loop already runs every five minutes, so it pokes the tick when the
 tick's own newest run is older than its hourly cadence (`tick_decision`, unit-tested in
 `tests/test_tick_dispatch.py`). Stateless, like the backfill dispatcher: the run list is the memory,
 so a handover cannot double-dispatch, and an unreadable list counts as due.

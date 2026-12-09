@@ -45,5 +45,5 @@ jobs:
         run: |
           set -o pipefail
           git config user.name "El Shabka"
-          git config user.email "ahmedzalta451@gmail.com"
+          git config user.email "268108245+ahmedzalta451-AI@users.noreply.github.com"
           python scripts/retrain.py --push 2>&1 | tail -40

@@ -1,17 +1,17 @@
-"""Runs the El Shabka cron routes in-process on a fixed 30-minute grid (no deployed site involved).
+"""Runs the El Shabka cron routes in-process on a fixed 5-minute grid (no deployed site involved).
 
 Imports shabka_api from the checked-out site repo and calls the same routes the deployed
 site exposes, with a throwaway secret. Prints only a one-line summary per call: the
 collectors handle private data and this repo's logs are public.
   python collect.py once   -> one results pass and one lab pass, then exit
-  python collect.py loop N -> ping on the 30-minute grid for N seconds (lab every 30 min)
+  python collect.py loop N -> ping on the 5-minute grid for N seconds (lab every 15 min)
   python collect.py backfill-dry -> today's real fotmob-backfill run list, decision printed,
                              nothing dispatched
 
 The same loop also dispatches the daily retrain workflow once its 01:30Z slot is due and
 GitHub shows no retrain run for today, and dispatches fotmob-backfill when one of its 4-hourly
 slots has no run of its own. A once-a-day cron can be dropped under load with no
-retry, and this loop already runs every 30 minutes, so the retrain is driven from here.
+retry, and this loop already runs every 5 minutes, so the retrain is driven from here.
 
 Three things used to fail silently and are now alarms (see alerts.py): a collector heartbeat
 that stops, a retrain that fails (it used to count as "handled today" and cost a whole day),
@@ -192,7 +192,7 @@ def maybe_tick(now=None, dry_run=False):
 
     GitHub's own crons on that repo arrive hours late (a 02:25Z slot ran at 13:25Z, and the
     workflows added on the morning of 8 Dec never ran at their first slot), so the collectors
-    cannot depend on them. This loop already runs every thirty minutes, so it keeps the tick moving:
+    cannot depend on them. This loop already runs every five minutes, so it keeps the tick moving:
     the tick then dispatches whichever collector is due, from its own cadence table.
     """
     utc = now or datetime.now(timezone.utc)
@@ -217,7 +217,7 @@ def maybe_backfill(now=None, dry_run=False):
 
     That workflow has a 4-hourly cron, and GitHub drops those fires under load: on 6 December
     the 04:17Z and 12:17Z fires never happened, which is eight hours of no capture. This loop
-    already runs every 30 minutes, so it covers the slot itself. Stateless on purpose: GitHub's
+    already runs every 5 minutes, so it covers the slot itself. Stateless on purpose: GitHub's
     own run list decides, so a fresh process after a handover cannot dispatch a second run for
     the same slot, and a run that is queued or in progress is left alone.
 
@@ -324,7 +324,7 @@ def main(argv=None):
     end = time.time() + int(argv[1])
     while True:
         now = time.time()
-        nxt = (int(now) // 1800 + 1) * 1800
+        nxt = (int(now) // 300 + 1) * 300
         if nxt >= end:
             break
         time.sleep(nxt - now)
