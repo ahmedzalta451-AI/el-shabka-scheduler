@@ -166,6 +166,7 @@ TAIL_LINES = 12            # how much of a failed run's output reaches the priva
 
 _lock = threading.Lock()
 _running = [None]
+_skip_reported = set()   # one skip line per process, not one every pass
 
 
 def stamp(now=None):
@@ -496,8 +497,10 @@ def _pass(now=None):
         # pass and fill the failure log: say once per pass that it is skipped, and collect nothing.
         missing = job.get("needs_env")
         if missing and not os.environ.get(missing):
-            print("%s lab %s: skipped, %s is not set in this workflow"
-                  % (stamp(now), job["name"], missing), flush=True)
+            if job["name"] not in _skip_reported:
+                _skip_reported.add(job["name"])
+                print("%s lab %s: skipped, %s is not set in this workflow"
+                      % (stamp(now), job["name"], missing), flush=True)
             continue
         run, reason = due_decision(read_value(job.get("last")), now, job["cadence_min"])
         if run:
