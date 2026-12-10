@@ -90,6 +90,8 @@ DUE = [
             ["tools/assert_fresh.py", "data_private/team_summary.json", "90", "generated_at",
              "--min-bytes", "100000"],
         ],
+        # counts and league codes only: the size of a rebuild has to be readable from this log
+        "echo": ["history shift accepted:", "rows "],
         "last": ["data_private/feature_table/_runs.jsonl", "run_at"],
         "cadence_min": 360,
         "log_run": "feature_table",
@@ -287,13 +289,13 @@ def run_steps(job):
             done = subprocess.run([sys.executable] + argv, cwd=WORK_DIR, capture_output=True,
                                   text=True, timeout=max(30, ceiling - spent), env=env)
         except subprocess.TimeoutExpired:
-            return 124, _tail(output + "\ntimed out after %.0f s: %s" % (time.time() - started,
-                                                                        " ".join(argv)))
+            return 124, output + "\ntimed out after %.0f s: %s" % (time.time() - started,
+                                                                    " ".join(argv))
         spent += time.time() - started
         output += (done.stdout or "") + "\n" + (done.stderr or "") + "\n"
         if done.returncode != 0:
-            return done.returncode, _tail(output)
-    return 0, _tail(output)
+            return done.returncode, output
+    return 0, output
 
 
 def log_run(job, code):
@@ -344,7 +346,8 @@ def run_one(job, now=None):
     before = read_value(job.get("rows"))
     try:
         ensure_clone()
-        code, tail = run_steps(job)
+        code, output = run_steps(job)
+        tail = _tail(output)
         log_run(job, code)
         if code == 0:
             write_meta(job)
@@ -355,6 +358,11 @@ def run_one(job, now=None):
             rows = " rows %s->%s" % (before, after) if job.get("rows") else ""
             print("%s lab %s exit=0 %.0fs%s commit=%s"
                   % (stamp(now), job["name"], took, rows, sha or "-"), flush=True)
+            # a job can name the lines of its own output that are safe to repeat here: counts only
+            prefixes = tuple(job.get("echo") or ())
+            for line in output.splitlines():
+                if prefixes and line.strip().startswith(prefixes):
+                    print("%s lab %s | %s" % (stamp(now), job["name"], line.strip()[:200]), flush=True)
         else:
             print("%s lab %s FAILED exit=%d %.0fs" % (stamp(now), job["name"], code, took), flush=True)
             record_failure(job, code, tail)
