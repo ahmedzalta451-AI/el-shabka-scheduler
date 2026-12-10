@@ -131,6 +131,22 @@ DUE = [
         "add": ["data_private/365scores", "data_private/heartbeat"],
     },
     {
+        # The private repo's daily backfill stopped with its minutes. Free plan: a 100-call ceiling and
+        # --cap 90, so it runs once a day and its own counter stops a second pass in the same day.
+        # Raw payloads stay in data_private/apifootball: the licence allows storing and training,
+        # not publishing.
+        "name": "apifootball",
+        "steps": [["tools/apifootball_collect.py", "backfill",
+                   "--from", "2022-07-01", "--to", "2025-06-30",
+                   "--max-fixtures", "0", "--cap", "90",
+                   "--min-interval", "6.5", "--quiet"]],
+        "needs_env": "API_FOOTBALL_KEY",
+        "last": ["data_private/apifootball/state/calls.jsonl", "ts"],
+        "cadence_min": 1440,
+        "timeout": 1800,
+        "add": ["data_private/apifootball", "data/apifootball", "data_private/heartbeat"],
+    },
+    {
         # Not a collector: it points the store-backup ref at the current main, which is the second
         # copy we can recover from if a bad commit or a force-push rewrites the store.
         "name": "store_backup",
