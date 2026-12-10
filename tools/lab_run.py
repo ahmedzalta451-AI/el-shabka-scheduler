@@ -70,6 +70,28 @@ DUE = [
         "timeout": 1500,
         "add": ["data_private/fotmob", "data_private/heartbeat"],
     },
+    {
+        # 59 hours behind: the model has been training on a table whose newest match is 7 December.
+        # Its own workflow is four commands in a row, each of which has to pass before the next.
+        "name": "feature_table",
+        "steps": [
+            ["-c", "import shutil; shutil.rmtree('/tmp/lab-raw', ignore_errors=True)"],
+            ["tools/build_feature_table.py", "--raw", "/tmp/lab-raw",
+             "--out", "data_private/feature_table.csv", "--refresh"],
+            ["tools/assert_fresh.py", "data_private/feature_table.csv", "120", "mtime",
+             "--min-lines", "40000"],
+            ["scripts/team_summary.py"],
+            ["tools/assert_fresh.py", "data_private/team_summary.json", "90", "generated_at",
+             "--min-bytes", "100000"],
+        ],
+        "last": ["data_private/feature_table/_runs.jsonl", "run_at"],
+        "cadence_min": 360,
+        "log_run": "feature_table",
+        "meta": ["data_private/feature_table.csv", "data_private/team_summary.json"],
+        "timeout": 1800,
+        "add": ["data_private/feature_table.csv", "data_private/team_summary.json",
+                "data_private/feature_table", "data_private/heartbeat"],
+    },
 ]
 
 STEP_TIMEOUT_SLACK = 120   # a step may use the run's ceiling plus this
