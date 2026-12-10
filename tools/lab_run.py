@@ -100,6 +100,25 @@ DUE = [
         "add": ["data_private/feature_table.csv", "data_private/team_summary.json",
                 "data_private/feature_table", "data_private/heartbeat"],
     },
+    {
+        "name": "365scores",
+        "steps": [["scripts/collect_365.py", "--comp", "552", "--max", "40"]],
+        "last": ["data_private/365scores/_runs.jsonl", "run_at"],
+        "cadence_min": 1440,
+        "log_run": "365scores",
+        "timeout": 1500,
+        "add": ["data_private/365scores", "data_private/heartbeat"],
+    },
+    {
+        # Not a collector: it points the store-backup ref at the current main, which is the second
+        # copy we can recover from if a bad commit or a force-push rewrites the store.
+        "name": "store_backup",
+        "kind": "ref_backup",
+        "last": ["data_private/heartbeat/store_backup.json", "run_at"],
+        "cadence_min": 1440,
+        "timeout": 300,
+        "add": [],
+    },
 ]
 
 FAIL_LOG = "data_private/heartbeat/lab_failures.jsonl"
@@ -251,6 +270,43 @@ def put_file(path, text, message):
         return json.loads(r.read().decode("utf-8", "replace") or "{}")
 
 
+def _api(method, path, body=None):
+    token = _token()
+    if not token:
+        raise RuntimeError("%s is not set" % TOKEN_ENV)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request("https://api.github.com" + path, data=data, method=method,
+                                 headers={"Authorization": "Bearer " + token,
+                                          "Accept": "application/vnd.github+json",
+                                          "User-Agent": "el-shabka-collector",
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read().decode("utf-8", "replace")
+    return json.loads(raw) if raw.strip() else {}
+
+
+def backup_ref():
+    """Point the store-backup ref at main. Returns the sha it now holds."""
+    head = _api("GET", "/repos/%s/git/ref/heads/main" % LAB_REPO) or {}
+    before = (head.get("object") or {}).get("sha") or ""
+    if not before:
+        raise RuntimeError("main's sha could not be read")
+    put_file("data_private/heartbeat/store_backup.json",
+             json.dumps({"run_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                         "main_sha": before}, indent=1) + "\n",
+             "store backup: %s" % before[:7])
+    head = _api("GET", "/repos/%s/git/ref/heads/main" % LAB_REPO) or {}
+    sha = (head.get("object") or {}).get("sha") or before
+    try:
+        _api("PATCH", "/repos/%s/git/refs/heads/store-backup" % LAB_REPO, {"sha": sha, "force": True})
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        _api("POST", "/repos/%s/git/refs" % LAB_REPO,
+             {"ref": "refs/heads/store-backup", "sha": sha})
+    return sha
+
+
 def record_failure(job, code, tail):
     """Keep the last few failures where the private repo can be read, scrubbed and small.
 
@@ -345,6 +401,11 @@ def run_one(job, now=None):
     started = time.time()
     before = read_value(job.get("rows"))
     try:
+        if job.get("kind") == "ref_backup":
+            sha = backup_ref()
+            print("%s lab %s exit=0 %.0fs ref=store-backup@%s"
+                  % (stamp(now), job["name"], time.time() - started, sha[:7]), flush=True)
+            return
         ensure_clone()
         code, output = run_steps(job)
         tail = _tail(output)
