@@ -19,6 +19,7 @@ and each one's numbers are checked before the next is added.
 """
 import base64
 import json
+import re
 import os
 import subprocess
 import sys
@@ -34,6 +35,7 @@ import alerts  # noqa: E402 - lives next to this script
 LAB_REPO = "ahmedzalta451-AI/el-shabka-lab"
 LAB_URL = "https://github.com/%s.git" % LAB_REPO
 WORK_DIR = os.environ.get("LAB_RUN_DIR", "/tmp/lab-run")
+SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_ENV = "GH_COMMIT_TOKEN"
 
 # The credential helper is a shell snippet that reads the token from the environment, so the
@@ -75,9 +77,13 @@ DUE = [
         # Its own workflow is four commands in a row, each of which has to pass before the next.
         "name": "feature_table",
         "steps": [
-            ["-c", "import shutil; shutil.rmtree('/tmp/lab-raw', ignore_errors=True)"],
+            ["-c", "import shutil, os; shutil.rmtree('/tmp/lab-raw', ignore_errors=True); "
+                   "os.path.exists('data_private/feature_table.csv') and "
+                   "shutil.copy('data_private/feature_table.csv', '/tmp/ft_prev.csv')"],
             ["tools/build_feature_table.py", "--raw", "/tmp/lab-raw",
              "--out", "data_private/feature_table.csv", "--refresh"],
+            [os.path.join(SELF_DIR, "ft_guard.py"), "--prev", "/tmp/ft_prev.csv",
+             "--new", "data_private/feature_table.csv", "--max-drop", "0.02"],
             ["tools/assert_fresh.py", "data_private/feature_table.csv", "120", "mtime",
              "--min-lines", "40000"],
             ["scripts/team_summary.py"],
@@ -94,6 +100,8 @@ DUE = [
     },
 ]
 
+FAIL_LOG = "data_private/heartbeat/lab_failures.jsonl"
+FAIL_KEEP = 5              # only the newest failures are kept; the file must stay small
 STEP_TIMEOUT_SLACK = 120   # a step may use the run's ceiling plus this
 GIT_TIMEOUT = 600
 TAIL_LINES = 12            # how much of a failed run's output reaches the private issue
@@ -198,6 +206,69 @@ def ensure_clone():
     _git(["config", "user.email", "collector@el-shabka.local"], WORK_DIR)
 
 
+SECRETS = [
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "[redacted-token]"),
+    (re.compile(r"ghp_[A-Za-z0-9]{20,}"), "[redacted-token]"),
+    (re.compile(r"ghs_[A-Za-z0-9]{20,}"), "[redacted-token]"),
+    (re.compile(r"x-access-token:[^@\s]+@"), "x-access-token:[redacted]@"),
+    (re.compile(r"https://[^/\s@]+:[^@\s]+@"), "https://[redacted]@"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{10,}"), "Bearer [redacted]"),
+]
+
+
+def scrub(text):
+    """No token and no credential-bearing URL ever reaches the repo, even in a failure tail."""
+    for pattern, replacement in SECRETS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def put_file(path, text, message):
+    """Create or replace one file in the lab repo through the contents API."""
+    token = _token()
+    if not token:
+        raise RuntimeError("%s is not set" % TOKEN_ENV)
+    url = "https://api.github.com/repos/%s/contents/%s" % (LAB_REPO, path)
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+               "User-Agent": "el-shabka-collector", "Content-Type": "application/json"}
+    sha = None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url + "?ref=main", headers=headers),
+                                    timeout=30) as r:
+            sha = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("sha")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    payload = {"message": message, "branch": "main",
+               "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+    if sha:
+        payload["sha"] = sha
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="PUT",
+                                 headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8", "replace") or "{}")
+
+
+def record_failure(job, code, tail):
+    """Keep the last few failures where the private repo can be read, scrubbed and small.
+
+    The public log gets one line by design, and the issue alarm needs a permission this token
+    does not have, so without this a failure has nowhere to say why it failed.
+    """
+    try:
+        raw = read_file(FAIL_LOG) or ""
+        kept = [line for line in raw.splitlines() if line.strip()][-(FAIL_KEEP - 1):]
+        entry = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "job": job["name"], "exit": code,
+                 "tail": [scrub(line)[:400] for line in tail]}
+        kept.append(json.dumps(entry, ensure_ascii=False))
+        put_file(FAIL_LOG, "\n".join(kept) + "\n",
+                 "lab failures: %s exit %d" % (job["name"], code))
+    except Exception as exc:  # noqa: BLE001 - reporting a failure must not fail the pass
+        print("%s lab %s could not record the failure: %s" % (stamp(), job["name"],
+                                                             type(exc).__name__), flush=True)
+
+
 def _tail(text, lines=TAIL_LINES):
     return (text or "").strip().splitlines()[-lines:]
 
@@ -286,6 +357,7 @@ def run_one(job, now=None):
                   % (stamp(now), job["name"], took, rows, sha or "-"), flush=True)
         else:
             print("%s lab %s FAILED exit=%d %.0fs" % (stamp(now), job["name"], code, took), flush=True)
+            record_failure(job, code, tail)
             _shout(job, "the %s collector failed inside the public loop" % job["name"], [
                 "- exit %d after %.0f s, running %s from %s main"
                 % (code, took, " + ".join(" ".join(argv) for argv in job["steps"]), LAB_REPO),
@@ -295,6 +367,7 @@ def run_one(job, now=None):
     except Exception as exc:  # noqa: BLE001 - a broken pass must never touch the loop
         print("%s lab %s FAILED %s: %s" % (stamp(now), job["name"], type(exc).__name__,
                                            str(exc)[:200]), flush=True)
+        record_failure(job, 1, ["%s: %s" % (type(exc).__name__, str(exc))])
         _shout(job, "the %s collector could not start inside the public loop" % job["name"], [
             "- %s: %s" % (type(exc).__name__, str(exc)[:500]),
             "- nothing was collected this cycle",
