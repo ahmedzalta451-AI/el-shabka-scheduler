@@ -73,6 +73,27 @@ DUE = [
         "add": ["data_private/fotmob", "data_private/heartbeat"],
     },
     {
+        # The private repo's own sportmonks workflow died with the minutes. Sidelined snapshots
+        # survive on this source (unlike FotMob), but the pre-kickoff window is what the model
+        # reads, so it runs hourly like egypt. The key comes in the environment and is written to
+        # a temp file here because the script reads a key file by design; it never enters the clone.
+        "name": "sportmonks",
+        "steps": [
+            ["-c", "import os, pathlib; p = pathlib.Path('/tmp/sm.key'); "
+                   "p.write_text(os.environ['SPORTMONKS_API_KEY'].strip()); p.chmod(0o600)"],
+            ["scripts/collect_sportmonks.py", "--pre-hours", "12",
+             "--max-fixtures", "40", "--max-teams", "30"],
+            ["-c", "import os; os.path.exists('/tmp/sm.key') and os.remove('/tmp/sm.key')"],
+        ],
+        "env": {"SM_KEY_FILE": "/tmp/sm.key"},
+        "needs_env": "SPORTMONKS_API_KEY",
+        "last": ["data_private/sportmonks/_state.json", "last_run_utc"],
+        "rows": ["data_private/sportmonks/_state.json", "sidelined_snapshots"],
+        "cadence_min": 60,
+        "timeout": 900,
+        "add": ["data_private/sportmonks", "data_private/heartbeat"],
+    },
+    {
         # 59 hours behind: the model has been training on a table whose newest match is 7 December.
         # Its own workflow is four commands in a row, each of which has to pass before the next.
         "name": "feature_table",
@@ -455,6 +476,13 @@ def _shout(job, title, lines):
 def _pass(now=None):
     now = now or datetime.now(timezone.utc)
     for job in DUE:
+        # A collector whose credential is not in this repo's environment would only fail every
+        # pass and fill the failure log: say once per pass that it is skipped, and collect nothing.
+        missing = job.get("needs_env")
+        if missing and not os.environ.get(missing):
+            print("%s lab %s: skipped, %s is not set in this workflow"
+                  % (stamp(now), job["name"], missing), flush=True)
+            continue
         run, reason = due_decision(read_value(job.get("last")), now, job["cadence_min"])
         if run:
             run_one(job, now)
