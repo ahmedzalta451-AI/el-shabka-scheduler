@@ -8,6 +8,10 @@ collectors handle private data and this repo's logs are public.
   python collect.py backfill-dry -> today's real fotmob-backfill run list, decision printed,
                              nothing dispatched
 
+It also runs the private lab's collectors itself (lab_run.py): that repo's Actions minutes ran
+out on 10 December, and the egyptian-league store was the first thing to stop. Same reasoning as
+below - this loop already runs, so it carries the work rather than dispatching it.
+
 The same loop also dispatches the daily retrain workflow once its 01:30Z slot is due and
 GitHub shows no retrain run for today, and dispatches fotmob-backfill when one of its 4-hourly
 slots has no run of its own. A once-a-day cron can be dropped under load with no
@@ -59,6 +63,7 @@ _tick_checked = [0.0]
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts  # noqa: E402 - lives next to this script
+import lab_run  # noqa: E402 - runs the private lab's collectors while that repo has no minutes
 
 
 # الـ sha اللي الكوليكتور ده شغال عليه. بيتكتب في الـ heartbeat، والفحص اللي في فيرسيل
@@ -329,6 +334,13 @@ def main(argv=None):
             break
         time.sleep(nxt - now)
         call("results")
+        # المعمل بعد نداء الموقع، وعلى ثريد: الشبكة دي هي اللي الموقع متعايش عليها، ومفيش حاجة
+        # في المعمل تستاهل تأخرها. الاستثناء هنا متمسوك برضه لو الثريد نفسه اترفض يبدأ.
+        try:
+            lab_run.maybe_lab()
+        except Exception as exc:  # noqa: BLE001
+            print("%s lab pass failed to start: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                           type(exc).__name__, str(exc)[:120]), flush=True)
         if time.gmtime().tm_min % 15 < 5:
             call("lab")
         if time.gmtime().tm_min % 30 < 5:
