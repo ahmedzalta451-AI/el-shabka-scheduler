@@ -168,7 +168,9 @@ def ensure_clone():
                        LAB_URL, WORK_DIR], os.path.dirname(WORK_DIR) or "/tmp")
         if cloned.returncode != 0:
             raise RuntimeError("clone failed: %s" % (cloned.stderr or cloned.stdout).strip()[-300:])
-        _git(["config", "credential.helper", CRED_HELPER], WORK_DIR)
+    # set on every pass, not only at clone time: a work dir that outlives one pass (the bridge
+    # running from a laptop) had its helper cleared by hand once and every push after it failed
+    _git(["config", "credential.helper", CRED_HELPER], WORK_DIR)
     # a bot identity, never a person: these commits land in the private repo and carry a name
     _git(["config", "user.name", "el-shabka public collector"], WORK_DIR)
     _git(["config", "user.email", "collector@el-shabka.local"], WORK_DIR)
