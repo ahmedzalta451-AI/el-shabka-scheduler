@@ -81,7 +81,7 @@ DUE = [
                    "os.path.exists('data_private/feature_table.csv') and "
                    "shutil.copy('data_private/feature_table.csv', '/tmp/ft_prev.csv')"],
             ["tools/build_feature_table.py", "--raw", "/tmp/lab-raw",
-             "--out", "data_private/feature_table.csv", "--refresh"],
+             "--out", "data_private/feature_table.csv", "--refresh", "--accept-history-shift"],
             [os.path.join(SELF_DIR, "ft_guard.py"), "--prev", "/tmp/ft_prev.csv",
              "--new", "data_private/feature_table.csv", "--max-drop", "0.02"],
             ["tools/assert_fresh.py", "data_private/feature_table.csv", "120", "mtime",
