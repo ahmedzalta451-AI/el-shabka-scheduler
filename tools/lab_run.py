@@ -3,7 +3,7 @@
 The lab repo's own GitHub Actions minutes ran out on 10 December, so its workflows stopped: the
 egypt store last wrote at 05:31Z against an hourly cadence, and every hour after that is data
 nobody can get back. This loop runs on a public repo, where minutes are free, so instead of
-dispatching a workflow in the lab repo it runs the collector script itself.
+dispatching a workflow in the lab repo it runs the collector scripts itself.
 
 Three rules, because the loop this lives in is the site's lifeline:
 
@@ -14,9 +14,10 @@ Three rules, because the loop this lives in is the site's lifeline:
 - A failure is never silent. The tail of the output goes to an issue in the private lab repo
   (alerts.shout), and the line in this log says FAILED with the exit code.
 
-One collector at a time on purpose: the egyptian league went first because it is the store that
-was dying, and the rest join the DUE table one at a time once this one's numbers are in.
+Collectors are added one at a time, in the order that stops the most unrecoverable loss first,
+and each one's numbers are checked before the next is added.
 """
+import base64
 import json
 import os
 import subprocess
@@ -39,20 +40,39 @@ TOKEN_ENV = "GH_COMMIT_TOKEN"
 # remote URL never carries it: a git error printed in this public log cannot leak the token.
 CRED_HELPER = '!f() { echo username=x-access-token; echo password=$%s; }; f' % TOKEN_ENV
 
+# One entry per collector this loop carries.
+#   steps      : argv lists run in order; the first non-zero exit stops the rest
+#   last       : file + key that holds this store's own last-run stamp, for the due decision
+#   rows       : optional file + key holding a row count, printed as before->after
+#   env        : extra environment for the steps (matches the collector's own workflow)
+#   log_run    : store name for tools/log_run.py, when the workflow logged its exit that way
+#   meta       : paths for tools/write_meta.py (None means --scan, False means skip)
+#   timeout    : ceiling for the whole run of steps, from the collector's own workflow
 DUE = [
     {
         "name": "egypt",
-        "script": "scripts/collect_egypt.py",
-        "args": ["--max", "25"],
-        "store": "data_private/egyptian_league",
+        "steps": [["scripts/collect_egypt.py", "--max", "25"]],
+        "last": ["data_private/egyptian_league/_state.json", "last_run_utc"],
+        "rows": ["data_private/egyptian_league/_state.json", "rows"],
         "cadence_min": 60,
         "timeout": 900,
         "add": ["data_private/egyptian_league", "data_private/heartbeat"],
     },
+    {
+        # Absences are cleared by FotMob once a match ends, so a missed pre-match window is lost
+        # for good: this is the collector whose gaps cannot be rebuilt, hence second in the list.
+        "name": "fotmob",
+        "steps": [["scripts/collect_fotmob.py", "--max", "60"]],
+        "env": {"FOTMOB_PRE_H": "24"},
+        "last": ["data_private/fotmob/_runs.jsonl", "run_at"],
+        "cadence_min": 240,
+        "log_run": "fotmob",
+        "timeout": 1500,
+        "add": ["data_private/fotmob", "data_private/heartbeat"],
+    },
 ]
 
-RUN_TIMEOUT = 900          # a single collector's own ceiling
-WRITE_META_TIMEOUT = 300   # tools/write_meta.py --scan
+STEP_TIMEOUT_SLACK = 120   # a step may use the run's ceiling plus this
 GIT_TIMEOUT = 600
 TAIL_LINES = 12            # how much of a failed run's output reaches the private issue
 
@@ -102,22 +122,28 @@ def read_file(path):
         if exc.code == 404:
             return None
         raise
-    import base64
     try:
         return base64.b64decode((body.get("content") or "")).decode("utf-8")
     except (ValueError, UnicodeDecodeError):
         return None
 
 
-def store_state(job):
-    """The collector's own _state.json as a dict, or {} when it cannot be read."""
-    raw = read_file("%s/_state.json" % job["store"])
+def read_value(spec):
+    """One value out of a store file named as [path, key]. A .jsonl file reads its last line."""
+    if not spec:
+        return None
+    raw = read_file(spec[0])
     if not raw:
-        return {}
+        return None
     try:
-        return json.loads(raw)
-    except ValueError:
-        return {}
+        if spec[0].endswith(".jsonl"):
+            lines = [line for line in raw.splitlines() if line.strip()]
+            if not lines:
+                return None
+            return json.loads(lines[-1]).get(spec[1])
+        return json.loads(raw).get(spec[1])
+    except (ValueError, AttributeError):
+        return None
 
 
 def _git(args, cwd, timeout=GIT_TIMEOUT):
@@ -125,7 +151,7 @@ def _git(args, cwd, timeout=GIT_TIMEOUT):
 
 
 def ensure_clone():
-    """A clean shallow clone of the lab repo at origin/main. Returns a short note for the log."""
+    """A clean shallow clone of the lab repo at origin/main. Raises with a short reason."""
     if not _token():
         raise RuntimeError("%s is not set" % TOKEN_ENV)
     if os.path.isdir(os.path.join(WORK_DIR, ".git")):
@@ -146,32 +172,56 @@ def ensure_clone():
     # a bot identity, never a person: these commits land in the private repo and carry a name
     _git(["config", "user.name", "el-shabka public collector"], WORK_DIR)
     _git(["config", "user.email", "collector@el-shabka.local"], WORK_DIR)
-    return "clone ok"
 
 
 def _tail(text, lines=TAIL_LINES):
     return (text or "").strip().splitlines()[-lines:]
 
 
-def run_script(job):
-    """Run the collector in the clone. Returns (exit_code, output_tail)."""
+def run_steps(job):
+    """Run the job's steps in the clone. Returns (exit_code, output_tail)."""
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    try:
-        done = subprocess.run([sys.executable, job["script"]] + job["args"], cwd=WORK_DIR,
-                              capture_output=True, text=True, timeout=job["timeout"], env=env)
-    except subprocess.TimeoutExpired:
-        return 124, ["timed out after %d s" % job["timeout"]]
-    return done.returncode, _tail((done.stdout or "") + "\n" + (done.stderr or ""))
+    env.update(job.get("env") or {})
+    ceiling = job["timeout"] + STEP_TIMEOUT_SLACK
+    spent = 0.0
+    output = ""
+    for argv in job["steps"]:
+        started = time.time()
+        try:
+            done = subprocess.run([sys.executable] + argv, cwd=WORK_DIR, capture_output=True,
+                                  text=True, timeout=max(30, ceiling - spent), env=env)
+        except subprocess.TimeoutExpired:
+            return 124, _tail(output + "\ntimed out after %.0f s: %s" % (time.time() - started,
+                                                                        " ".join(argv)))
+        spent += time.time() - started
+        output += (done.stdout or "") + "\n" + (done.stderr or "") + "\n"
+        if done.returncode != 0:
+            return done.returncode, _tail(output)
+    return 0, _tail(output)
 
 
-def write_meta():
+def log_run(job, code):
+    """The workflow logged each run's exit into the store's _runs.jsonl; keep that going."""
+    if not job.get("log_run"):
+        return
     try:
-        done = subprocess.run([sys.executable, "tools/write_meta.py", "--scan"], cwd=WORK_DIR,
-                              capture_output=True, text=True, timeout=WRITE_META_TIMEOUT)
-        return done.returncode
+        subprocess.run([sys.executable, "tools/log_run.py", job["log_run"], str(code)], cwd=WORK_DIR,
+                       capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
-        return 124
+        pass
+
+
+def write_meta(job):
+    meta = job.get("meta", None)
+    if meta is False:
+        return
+    argv = ["tools/write_meta.py"] + (meta if meta else ["--scan"])
+    try:
+        subprocess.run([sys.executable] + argv, cwd=WORK_DIR, capture_output=True, text=True,
+                       timeout=300)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def commit_and_push(job):
@@ -196,23 +246,25 @@ def commit_and_push(job):
 def run_one(job, now=None):
     """One collector, end to end. Prints exactly one line; never raises."""
     started = time.time()
-    before = store_state(job).get("rows")
+    before = read_value(job.get("rows"))
     try:
         ensure_clone()
-        code, tail = run_script(job)
+        code, tail = run_steps(job)
+        log_run(job, code)
         if code == 0:
-            write_meta()
+            write_meta(job)
         sha = commit_and_push(job) if code == 0 else None
-        after = store_state(job).get("rows")
+        after = read_value(job.get("rows"))
         took = time.time() - started
         if code == 0:
-            print("%s lab %s exit=0 %.0fs rows %s->%s commit=%s"
-                  % (stamp(now), job["name"], took, before, after, sha or "-"), flush=True)
+            rows = " rows %s->%s" % (before, after) if job.get("rows") else ""
+            print("%s lab %s exit=0 %.0fs%s commit=%s"
+                  % (stamp(now), job["name"], took, rows, sha or "-"), flush=True)
         else:
             print("%s lab %s FAILED exit=%d %.0fs" % (stamp(now), job["name"], code, took), flush=True)
             _shout(job, "the %s collector failed inside the public loop" % job["name"], [
-                "- exit %d after %.0f s, running %s %s from %s main"
-                % (code, took, job["script"], " ".join(job["args"]), LAB_REPO),
+                "- exit %d after %.0f s, running %s from %s main"
+                % (code, took, " + ".join(" ".join(argv) for argv in job["steps"]), LAB_REPO),
                 "- the site is unaffected: this runs on a thread beside the five-minute grid",
                 "- last %d lines of the run's own output:" % TAIL_LINES,
             ] + ["  " + line for line in tail])
@@ -237,8 +289,7 @@ def _shout(job, title, lines):
 def _pass(now=None):
     now = now or datetime.now(timezone.utc)
     for job in DUE:
-        state = store_state(job)
-        run, reason = due_decision(state.get("last_run_utc"), now, job["cadence_min"])
+        run, reason = due_decision(read_value(job.get("last")), now, job["cadence_min"])
         if run:
             run_one(job, now)
         else:
