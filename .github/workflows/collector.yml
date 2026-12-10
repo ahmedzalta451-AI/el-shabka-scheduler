@@ -46,4 +46,5 @@ jobs:
         working-directory: site
         env:
           GH_COMMIT_TOKEN: ${{ secrets.GH_COMMIT_TOKEN }}
+          SPORTMONKS_API_KEY: ${{ secrets.SPORTMONKS_API_KEY }}
         run: python ../sched/tools/collect.py loop 9000
