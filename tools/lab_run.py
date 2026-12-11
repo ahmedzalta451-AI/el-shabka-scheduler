@@ -52,15 +52,6 @@ CRED_HELPER = '!f() { echo username=x-access-token; echo password=$%s; }; f' % T
 #   timeout    : ceiling for the whole run of steps, from the collector's own workflow
 DUE = [
     {
-        "name": "egypt",
-        "steps": [["scripts/collect_egypt.py", "--max", "25"]],
-        "last": ["data_private/egyptian_league/_state.json", "last_run_utc"],
-        "rows": ["data_private/egyptian_league/_state.json", "rows"],
-        "cadence_min": 60,
-        "timeout": 900,
-        "add": ["data_private/egyptian_league", "data_private/heartbeat"],
-    },
-    {
         # Absences are cleared by FotMob once a match ends, so a missed pre-match window is lost
         # for good: this is the collector whose gaps cannot be rebuilt, hence second in the list.
         "name": "fotmob",
