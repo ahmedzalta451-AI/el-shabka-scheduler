@@ -64,6 +64,7 @@ _tick_checked = [0.0]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts  # noqa: E402 - lives next to this script
 import lab_run  # noqa: E402 - runs the private lab's collectors while that repo has no minutes
+import store_alarm  # noqa: E402 - the store-staleness alarm rides this loop
 
 
 # الـ sha اللي الكوليكتور ده شغال عليه. بيتكتب في الـ heartbeat، والفحص اللي في فيرسيل
@@ -284,8 +285,8 @@ def record_entries():
         return None
 
 
-def run_alarms(heartbeat=True, results=True):
-    """Two checks that must never take the collector down with them."""
+def run_alarms(heartbeat=True, results=True, stores=False):
+    """The checks that must never take the collector down with them."""
     if heartbeat:
         try:
             alerts.check_heartbeats()
@@ -300,6 +301,16 @@ def run_alarms(heartbeat=True, results=True):
             except Exception as exc:  # noqa: BLE001
                 print("%s results alarm failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
                                                            type(exc).__name__, str(exc)[:120]), flush=True)
+    if stores:
+        # A store that stops being written is the failure the private repo's store-health workflow
+        # used to catch, and that workflow cannot run any more (the repo has no Actions minutes, so
+        # every run there starts zero steps). The judgement lives in the lab repo's store_health.py;
+        # store_alarm.py asks the same question from here, where the loop is already awake.
+        try:
+            store_alarm.check()
+        except Exception as exc:  # noqa: BLE001
+            print("%s store alarm failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                     type(exc).__name__, str(exc)[:120]), flush=True)
 
 
 
@@ -324,7 +335,7 @@ def main(argv=None):
     if mode == "once":
         a = call("results")
         b = call("lab")
-        run_alarms(heartbeat=False, results=True)
+        run_alarms(heartbeat=False, results=True, stores=True)
         return 0 if a == 200 and b == 200 else 1
     end = time.time() + int(argv[1])
     while True:
@@ -344,7 +355,7 @@ def main(argv=None):
         if time.gmtime().tm_min % 15 < 5:
             call("lab")
         if time.gmtime().tm_min % 30 < 5:
-            run_alarms()
+            run_alarms(stores=True)
         try:
             maybe_retrain()
         except Exception as exc:  # noqa: BLE001
