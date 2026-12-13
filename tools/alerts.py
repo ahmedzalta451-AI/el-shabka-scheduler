@@ -33,8 +33,10 @@ ALARM_TITLE_PREFIX = "[alarm]"
 # a job that has not written its heartbeat for this long is treated as stopped
 HEARTBEAT_MAX_AGE = {"results": 20 * 60, "lab": 45 * 60}
 
-# a fixture with no result this long after kickoff is an alarm, not a wait
-UNSETTLED_GRACE_HOURS = 4
+# A fixture with no result this long after kickoff is an alarm, not a wait. A league match is over
+# about 1h50 after kickoff and the results tick runs every 5 minutes, so 2h15 leaves ~25 minutes for
+# the write. Four hours was long enough for a broken fixture to sit unnoticed through a whole evening.
+UNSETTLED_GRACE_HOURS = 2.25
 
 # the same open issue gets a new comment at most this often
 COMMENT_COOLDOWN = 6 * 3600
