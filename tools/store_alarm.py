@@ -24,6 +24,7 @@ import json
 import sys
 from datetime import datetime, timedelta, timezone
 
+import alerts
 import lab_run
 
 # One row per store we own: the file and key that hold its collector's own last-run stamp, and how
@@ -43,6 +44,9 @@ STORES = [
 ]
 
 STATE_PATH = "data_private/heartbeat/store_alarm.json"
+# ثابت من غير أي عدد جوّاه: العنوان هو مفتاح منع التكرار في alerts.shout، ولو فيه عدد
+# كل تشغيلة كانت هتفتح issue جديد.
+STORE_ALARM_TITLE = "a store stopped being written"
 # a store that is already stale gets its record refreshed this often, so the file keeps a current age
 REFRESH_MINUTES = 60
 
@@ -100,7 +104,34 @@ def _should_write(previous, stale_names, now):
     return checked is None or (now - checked) > timedelta(minutes=REFRESH_MINUTES)
 
 
-def check(now=None, read=None, write=None, simulate=None, dry_run=False):
+def _notify(stale, rows):
+    """Tell a person, not only the log.
+
+    The verdict used to end at a JSON file and one line in a public log nobody reads, which is the
+    same silence this alarm exists to break. The loop already owns an alarm path - alerts.shout
+    opens one issue in the private repo and bumps it at most once per cooldown - so a stopped store
+    now reaches someone. Recovery closes the issue again: an alarm left open after the fix teaches
+    people to ignore alarms.
+    """
+    try:
+        if stale:
+            lines = ["%d of %d stores stopped being written:" % (len(stale), len(rows)), ""]
+            for r in stale:
+                lines.append("- `%s`: last run %s, limit %dh (%s)" % (
+                    r["store"],
+                    "%.1fh old" % r["age_h"] if r["age_h"] is not None else "never recorded",
+                    r["limit_h"], r["note"]))
+            lines.append("")
+            lines.append("Judged from the public collector loop: the private repo's store-health "
+                         "workflow cannot run while that repo has no Actions minutes.")
+            return alerts.shout("store", STORE_ALARM_TITLE, lines)
+        return alerts.clear_alarm("store", lambda title: title == STORE_ALARM_TITLE)
+    except Exception as exc:  # noqa: BLE001 - the alarm must never stop the collector
+        print("store alarm could not be raised: %s: %s" % (type(exc).__name__, str(exc)[:120]), flush=True)
+        return None
+
+
+def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=True):
     """Judge every store, say so in one line per stopped store, and record the verdict."""
     now = now or datetime.now(timezone.utc)
     rows = judge(now, read=read, simulate=simulate)
@@ -136,6 +167,8 @@ def check(now=None, read=None, write=None, simulate=None, dry_run=False):
                        if stale else "store alarm: every store is writing")
             (write or lab_run.put_file)(STATE_PATH, json.dumps(record, ensure_ascii=False, indent=1) + "\n",
                                         message)
+        if notify:
+            _notify(stale, rows)
     return 1 if stale else 0
 
 
