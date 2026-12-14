@@ -21,7 +21,7 @@ Three things used to fail silently and are now alarms (see alerts.py): a collect
 that stops, a retrain that fails (it used to count as "handled today" and cost a whole day),
 and a fixture that kicked off hours ago with no result.
 """
-import base64, io, os, subprocess, sys, time, json, secrets, contextlib, urllib.error, urllib.request
+import base64, hashlib, io, os, subprocess, sys, time, json, secrets, contextlib, urllib.error, urllib.request
 from datetime import datetime, timezone
 
 os.environ["CRON_SECRET"] = secrets.token_urlsafe(24)
@@ -75,9 +75,12 @@ RUNNER_SHA = os.environ.get("GITHUB_SHA", "").strip()
 # --------------------------------------------------------------------- reloading the site checkout
 # The loop imports the site's app once and then runs for up to two and a half hours. That is how a
 # fix pushed at 22:11 sat unused while the run that started at 22:00 kept writing results with the
-# old matcher. Now every tick asks whether the site checkout is behind origin/main, pulls it, and
-# re-executes itself so the next tick runs the new code.
-REEXEC_SHA = os.environ.get("SHABKA_REEXEC_SHA", "").strip()
+# old matcher. Now every tick fingerprints the Python in the checkout and, when it has moved,
+# re-executes the process so the next tick runs the new code.
+#
+# The fingerprint is over tracked *.py files, not over HEAD: the cron commits data every few
+# minutes, and restarting on every result would be worse than the problem.
+REEXEC_PRINT = os.environ.get("SHABKA_REEXEC_PRINT", "").strip()
 
 
 def _git(*args, timeout=90):
@@ -90,35 +93,34 @@ def _git(*args, timeout=90):
     return r
 
 
-def site_head():
-    r = _git("rev-parse", "HEAD")
-    return (r.stdout or "").strip() if r and r.returncode == 0 else None
-
-
-def site_is_behind():
-    """origin/main sha when the checkout is behind it, else None."""
-    f = _git("fetch", "--quiet", "origin", "main")
-    if not f or f.returncode != 0:
+def code_fingerprint(ref="HEAD"):
+    """A stable hash of the Python at a git ref (the files the process imports)."""
+    r = _git("ls-tree", "-r", ref)
+    if not r or r.returncode != 0:
         return None
-    r = _git("rev-parse", "origin/main")
-    origin = (r.stdout or "").strip() if r and r.returncode == 0 else None
-    head = site_head()
-    if not origin or not head or origin == head:
+    py = [line for line in r.stdout.splitlines() if line.split("\t")[-1].endswith(".py")]
+    if not py:
         return None
-    return origin
+    return hashlib.sha1("\n".join(py).encode("utf-8")).hexdigest()[:16]
 
 
 def reload_site(remaining, quiet=False):
-    """Pull the site checkout and re-exec this process so the next tick runs the new code.
+    """Pull a code change that landed after this process started, then re-exec so it is imported.
 
-    Returns only when it did nothing. The pull only happens on a clean tree (the cron commits its
-    own writes), and a sha we already re-executed for is never retried, so a broken checkout can
-    not turn into a restart loop. It also waits for a lab pass to finish: exec replaces the process
-    and a daemon thread killed mid-push would leave the private repo half written.
+    Returns only when it did nothing. Only tracked *.py files count: the cron commits data every few
+    minutes and restarting on every result would be worse than the problem. The pull only happens on
+    a clean tree, a fingerprint already re-executed for is never retried (so a bad checkout cannot
+    loop), and it waits for a lab pass to finish because exec replaces the process and a daemon
+    thread killed mid-push would leave the private repo half written.
     """
-    origin = site_is_behind()
-    done = os.environ.get("SHABKA_REEXEC_SHA", "").strip() or REEXEC_SHA
-    if not origin or origin == done:
+    f = _git("fetch", "--quiet", "origin", "main")
+    if not f or f.returncode != 0:
+        return False
+    here, there = code_fingerprint("HEAD"), code_fingerprint("origin/main")
+    if not here or not there or here == there:
+        return False
+    done = os.environ.get("SHABKA_REEXEC_PRINT", "").strip() or REEXEC_PRINT
+    if there == done:
         return False
     if lab_run.busy():
         if not quiet:
@@ -131,18 +133,16 @@ def reload_site(remaining, quiet=False):
             print("%s site checkout has local changes, not reloading" % time.strftime("%H:%M:%SZ", time.gmtime()),
                   flush=True)
         return False
-    head = site_head()
     pr = _git("pull", "--rebase", "--quiet", "origin", "main")
     if not pr or pr.returncode != 0:
         if not quiet:
             print("%s site pull failed: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
                                                ((pr.stderr if pr else "") or "")[:200].replace("\n", " ")), flush=True)
         return False
-    new = site_head() or origin
-    print("%s reloading collector: site %s -> %s, %ds left in this run"
-          % (time.strftime("%H:%M:%SZ", time.gmtime()), (head or "?")[:7], new[:7], max(0, int(remaining))),
+    print("%s reloading collector: site code %s -> %s, %ds left in this run"
+          % (time.strftime("%H:%M:%SZ", time.gmtime()), here, there, max(0, int(remaining))),
           flush=True)
-    os.environ["SHABKA_REEXEC_SHA"] = new
+    os.environ["SHABKA_REEXEC_PRINT"] = there
     sys.stdout.flush()
     sys.stderr.flush()
     argv = [sys.executable, sys.argv[0], "loop", str(max(300, int(remaining)))]
