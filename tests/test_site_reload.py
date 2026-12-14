@@ -1,17 +1,19 @@
-# -*- coding: utf-8 -*-
 """The collector used to keep running the site code it checked out at the start of a 2.5-hour run.
 
 A fix pushed at 22:11 was invisible to the run that started at 22:00, and two fixtures sat with no
-result until someone noticed. These tests pin the behaviour that replaces it: re-exec when the
-checkout's Python has moved, ignore commits that only touch data, and never turn a bad checkout
-into a restart loop.
+result until someone noticed. What is pinned here is the replacement: when the checkout's Python
+moves, the loop pulls and re-executes itself; commits that only touch data never restart it; a dirty
+checkout is left alone; and the same code is never re-executed twice.
 """
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
-
-import pytest
+import tempfile
+import threading
+import time
+import unittest
 
 TOOLS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools")
 COLLECT = os.path.join(TOOLS, "collect.py")
@@ -21,96 +23,102 @@ def git(path, *args):
     return subprocess.run(["git", "-C", path] + list(args), capture_output=True, text=True, check=True)
 
 
-@pytest.fixture()
-def repos(tmp_path, monkeypatch):
-    """A bare origin with a site clone (the collector's cwd) and a dev clone to push from."""
-    origin = tmp_path / "origin.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
-    site, dev = tmp_path / "site", tmp_path / "dev"
-    subprocess.run(["git", "clone", "-q", str(origin), str(site)], check=True, capture_output=True)
-    subprocess.run(["git", "clone", "-q", str(origin), str(dev)], check=True, capture_output=True)
-    for repo in (site, dev):
-        git(repo, "config", "user.email", "t@t")
-        git(repo, "config", "user.name", "t")
-    (dev / "shabka_api.py").write_text("# code v1\n")
-    (dev / "data.json").write_text("{}\n")
-    git(dev, "add", ".")
-    git(dev, "commit", "-qm", "first")
-    git(dev, "branch", "-M", "main")
-    git(dev, "push", "-q", "origin", "main")
-    git(site, "pull", "-q", "origin", "main")
-    monkeypatch.chdir(site)
-    monkeypatch.delenv("SHABKA_REEXEC_PRINT", raising=False)
-    sys.path.insert(0, TOOLS)
-    spec = importlib.util.spec_from_file_location("collect", COLLECT)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["collect"] = mod
-    spec.loader.exec_module(mod)
-    execs = []
-    mod.os.execv = lambda exe, argv: (execs.append(argv), pytest.fail("exec not expected"))[1]
-    return mod, dev, execs
+class ReloadWhenCodeMoves(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="reload-")
+        origin = os.path.join(self.tmp, "origin.git")
+        subprocess.run(["git", "init", "-q", "--bare", origin], check=True)
+        self.site = os.path.join(self.tmp, "site")
+        self.dev = os.path.join(self.tmp, "dev")
+        for repo in (self.site, self.dev):
+            subprocess.run(["git", "clone", "-q", origin, repo], check=True, capture_output=True)
+            git(repo, "config", "user.email", "t@t")
+            git(repo, "config", "user.name", "t")
+        with open(os.path.join(self.dev, "shabka_api.py"), "w", encoding="utf-8") as fh:
+            fh.write("# code v1\n")
+        with open(os.path.join(self.dev, "data.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        git(self.dev, "add", ".")
+        git(self.dev, "commit", "-qm", "first")
+        git(self.dev, "branch", "-M", "main")
+        git(self.dev, "push", "-q", "origin", "main")
+        git(self.site, "pull", "-q", "origin", "main")
+        self.cwd = os.getcwd()
+        os.chdir(self.site)
+        os.environ.pop("SHABKA_REEXEC_PRINT", None)
+        sys.path.insert(0, TOOLS)
+        spec = importlib.util.spec_from_file_location("collect", COLLECT)
+        self.mod = importlib.util.module_from_spec(spec)
+        sys.modules["collect"] = self.mod
+        spec.loader.exec_module(self.mod)
+        self.execs = []
+        self.mod.os.execv = self._no_exec
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        os.environ.pop("SHABKA_REEXEC_PRINT", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _no_exec(self, exe, argv):
+        self.execs.append(argv)
+        raise AssertionError("exec was not expected here")
+
+    def _exec_and_stop(self, exe, argv):
+        self.execs.append(argv)
+        raise SystemExit(0)
+
+    def push(self, name, text, msg):
+        with open(os.path.join(self.dev, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        git(self.dev, "add", ".")
+        git(self.dev, "commit", "-qm", msg)
+        git(self.dev, "push", "-q", "origin", "main")
+
+    def test_up_to_date_does_nothing(self):
+        self.assertFalse(self.mod.reload_site(900))
+        self.assertEqual(self.execs, [])
+
+    def test_data_only_commit_does_not_restart(self):
+        self.push("data.json", '{"n": 2}\n', "a result landed")
+        self.assertFalse(self.mod.reload_site(900))
+        self.assertEqual(self.execs, [])
+
+    def test_code_commit_pulls_and_reexecs(self):
+        self.push("shabka_api.py", "# code v2\n", "fix the matcher")
+        self.mod.os.execv = self._exec_and_stop
+        with self.assertRaises(SystemExit):
+            self.mod.reload_site(900)
+        self.assertEqual(self.execs[0][-2:], ["loop", "900"])
+        self.assertTrue(os.environ.get("SHABKA_REEXEC_PRINT"))
+        self.assertEqual(git(self.site, "rev-parse", "HEAD").stdout.strip(),
+                         git(self.site, "rev-parse", "origin/main").stdout.strip())
+
+    def test_same_code_never_reexecs_twice(self):
+        self.push("shabka_api.py", "# code v2\n", "fix the matcher")
+        self.mod.os.execv = self._exec_and_stop
+        with self.assertRaises(SystemExit):
+            self.mod.reload_site(900)
+        calls = len(self.execs)
+        self.assertFalse(self.mod.reload_site(900))
+        self.assertEqual(len(self.execs), calls)
+
+    def test_dirty_checkout_is_left_alone(self):
+        self.push("shabka_api.py", "# code v2\n", "fix the matcher")
+        with open(os.path.join(self.site, "shabka_api.py"), "a", encoding="utf-8") as fh:
+            fh.write("# local edit\n")
+        self.assertFalse(self.mod.reload_site(900))
+        self.assertEqual(self.execs, [])
+
+    def test_waits_for_a_running_lab_pass(self):
+        self.push("shabka_api.py", "# code v2\n", "fix the matcher")
+        thread = threading.Thread(target=lambda: time.sleep(0.6), daemon=True)
+        self.mod.lab_run._running[0] = thread
+        thread.start()
+        self.assertFalse(self.mod.reload_site(900))
+        self.assertEqual(self.execs, [])
+        thread.join()
+        self.assertFalse(self.mod.lab_run.busy())
 
 
-def push(dev, name, text, msg):
-    (dev / name).write_text(text)
-    git(dev, "add", ".")
-    git(dev, "commit", "-qm", msg)
-    git(dev, "push", "-q", "origin", "main")
-
-
-def test_up_to_date_does_nothing(repos):
-    mod, dev, execs = repos
-    assert mod.reload_site(900) is False
-    assert execs == []
-
-
-def test_data_only_commit_does_not_restart(repos):
-    mod, dev, execs = repos
-    push(dev, "data.json", '{"n": 2}\n', "a result landed")
-    assert mod.reload_site(900) is False
-    assert execs == []
-
-
-def test_code_commit_pulls_and_reexecs(repos):
-    mod, dev, execs = repos
-    push(dev, "shabka_api.py", "# code v2\n", "fix the matcher")
-    with pytest.raises(SystemExit):
-        mod.os.execv = lambda exe, argv: (execs.append(argv), (_ for _ in ()).throw(SystemExit(0)))[1]
-        mod.reload_site(900)
-    assert execs and execs[0][-2:] == ["loop", "900"]
-    assert os.environ.get("SHABKA_REEXEC_PRINT")
-    assert git(os.getcwd(), "rev-parse", "HEAD").stdout.strip() == git(os.getcwd(), "rev-parse", "origin/main").stdout.strip()
-
-
-def test_same_code_never_reexecs_twice(repos):
-    mod, dev, execs = repos
-    push(dev, "shabka_api.py", "# code v2\n", "fix the matcher")
-    with pytest.raises(SystemExit):
-        mod.os.execv = lambda exe, argv: (execs.append(argv), (_ for _ in ()).throw(SystemExit(0)))[1]
-        mod.reload_site(900)
-    calls = len(execs)
-    assert mod.reload_site(900) is False
-    assert len(execs) == calls
-
-
-def test_dirty_checkout_is_left_alone(repos):
-    mod, dev, execs = repos
-    push(dev, "shabka_api.py", "# code v2\n", "fix the matcher")
-    with open("shabka_api.py", "a", encoding="utf-8") as fh:
-        fh.write("# local edit\n")
-    assert mod.reload_site(900) is False
-    assert execs == []
-
-
-def test_waits_for_a_running_lab_pass(repos):
-    import threading
-    import time
-    mod, dev, execs = repos
-    push(dev, "shabka_api.py", "# code v2\n", "fix the matcher")
-    t = threading.Thread(target=lambda: time.sleep(0.6), daemon=True)
-    mod.lab_run._running[0] = t
-    t.start()
-    assert mod.reload_site(900) is False
-    assert execs == []
-    t.join()
-    assert mod.lab_run.busy() is False
+if __name__ == "__main__":
+    unittest.main()
