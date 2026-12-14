@@ -21,7 +21,7 @@ Three things used to fail silently and are now alarms (see alerts.py): a collect
 that stops, a retrain that fails (it used to count as "handled today" and cost a whole day),
 and a fixture that kicked off hours ago with no result.
 """
-import base64, io, os, sys, time, json, secrets, contextlib, urllib.error, urllib.request
+import base64, io, os, subprocess, sys, time, json, secrets, contextlib, urllib.error, urllib.request
 from datetime import datetime, timezone
 
 os.environ["CRON_SECRET"] = secrets.token_urlsafe(24)
@@ -70,6 +70,83 @@ import store_alarm  # noqa: E402 - the store-staleness alarm rides this loop
 # الـ sha اللي الكوليكتور ده شغال عليه. بيتكتب في الـ heartbeat، والفحص اللي في فيرسيل
 # بيقارنه بـ main: كوليكتور شغال على كود قديم حاجة لازم تتقال، مش حاجة تفضل مستخبية.
 RUNNER_SHA = os.environ.get("GITHUB_SHA", "").strip()
+
+
+# --------------------------------------------------------------------- reloading the site checkout
+# The loop imports the site's app once and then runs for up to two and a half hours. That is how a
+# fix pushed at 22:11 sat unused while the run that started at 22:00 kept writing results with the
+# old matcher. Now every tick asks whether the site checkout is behind origin/main, pulls it, and
+# re-executes itself so the next tick runs the new code.
+REEXEC_SHA = os.environ.get("SHABKA_REEXEC_SHA", "").strip()
+
+
+def _git(*args, timeout=90):
+    """Run git in the site checkout (the working directory the workflow starts us in)."""
+    try:
+        r = subprocess.run(["git", "-C", os.getcwd()] + list(args), capture_output=True,
+                           text=True, timeout=timeout)
+    except Exception:                              # noqa: BLE001 - no git, no reload
+        return None
+    return r
+
+
+def site_head():
+    r = _git("rev-parse", "HEAD")
+    return (r.stdout or "").strip() if r and r.returncode == 0 else None
+
+
+def site_is_behind():
+    """origin/main sha when the checkout is behind it, else None."""
+    f = _git("fetch", "--quiet", "origin", "main")
+    if not f or f.returncode != 0:
+        return None
+    r = _git("rev-parse", "origin/main")
+    origin = (r.stdout or "").strip() if r and r.returncode == 0 else None
+    head = site_head()
+    if not origin or not head or origin == head:
+        return None
+    return origin
+
+
+def reload_site(remaining, quiet=False):
+    """Pull the site checkout and re-exec this process so the next tick runs the new code.
+
+    Returns only when it did nothing. The pull only happens on a clean tree (the cron commits its
+    own writes), and a sha we already re-executed for is never retried, so a broken checkout can
+    not turn into a restart loop. It also waits for a lab pass to finish: exec replaces the process
+    and a daemon thread killed mid-push would leave the private repo half written.
+    """
+    origin = site_is_behind()
+    done = os.environ.get("SHABKA_REEXEC_SHA", "").strip() or REEXEC_SHA
+    if not origin or origin == done:
+        return False
+    if lab_run.busy():
+        if not quiet:
+            print("%s lab pass still running, reloading after it" % time.strftime("%H:%M:%SZ", time.gmtime()),
+                  flush=True)
+        return False
+    st = _git("status", "--porcelain")
+    if not st or st.returncode != 0 or st.stdout.strip():
+        if not quiet:
+            print("%s site checkout has local changes, not reloading" % time.strftime("%H:%M:%SZ", time.gmtime()),
+                  flush=True)
+        return False
+    head = site_head()
+    pr = _git("pull", "--rebase", "--quiet", "origin", "main")
+    if not pr or pr.returncode != 0:
+        if not quiet:
+            print("%s site pull failed: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                               ((pr.stderr if pr else "") or "")[:200].replace("\n", " ")), flush=True)
+        return False
+    new = site_head() or origin
+    print("%s reloading collector: site %s -> %s, %ds left in this run"
+          % (time.strftime("%H:%M:%SZ", time.gmtime()), (head or "?")[:7], new[:7], max(0, int(remaining))),
+          flush=True)
+    os.environ["SHABKA_REEXEC_SHA"] = new
+    sys.stdout.flush()
+    sys.stderr.flush()
+    argv = [sys.executable, sys.argv[0], "loop", str(max(300, int(remaining)))]
+    os.execv(sys.executable, argv)
 
 
 def call(route):
@@ -345,12 +422,14 @@ def main(argv=None):
         run_alarms(heartbeat=False, results=True, stores=True)
         return 0 if a == 200 and b == 200 else 1
     end = time.time() + int(argv[1])
+    reload_site(end - time.time(), quiet=True)
     while True:
         now = time.time()
         nxt = (int(now) // 300 + 1) * 300
         if nxt >= end:
             break
         time.sleep(nxt - now)
+        reload_site(end - time.time())
         call("results")
         # المعمل بعد نداء الموقع، وعلى ثريد: الشبكة دي هي اللي الموقع متعايش عليها، ومفيش حاجة
         # في المعمل تستاهل تأخرها. الاستثناء هنا متمسوك برضه لو الثريد نفسه اترفض يبدأ.

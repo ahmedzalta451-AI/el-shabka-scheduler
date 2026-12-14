@@ -500,6 +500,12 @@ def _pass(now=None):
             print("%s lab %s: %s" % (stamp(now), job["name"], reason), flush=True)
 
 
+def busy():
+    """True while a lab pass is still running on its thread."""
+    with _lock:
+        return _running[0] is not None and _running[0].is_alive()
+
+
 def maybe_lab(now=None):
     """Start one pass on a thread unless the last one is still running. Never blocks the grid."""
     with _lock:
