@@ -28,7 +28,13 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 LAB_REPO = "ahmedzalta451-AI/el-shabka-lab"
+# Where an alarm goes when the private repo's issues are out of the token's reach. The public
+# scheduler repo is the fallback because it is the repo the loop runs in and its issues are
+# writable, and because a body there is counts only - never a store row or a team name.
+SCHED_REPO = "ahmedzalta451-AI/el-shabka-scheduler"
 ALARM_TITLE_PREFIX = "[alarm]"
+
+_target_cache = []
 
 # a job that has not written its heartbeat for this long is treated as stopped
 HEARTBEAT_MAX_AGE = {"results": 20 * 60, "lab": 45 * 60}
@@ -134,8 +140,33 @@ def unsettled(entries, now=None, grace_hours=UNSETTLED_GRACE_HOURS):
 
 # ------------------------------------------------------------------ shouting
 
+def _issues_target(probe=None):
+    """(repo, public_only) for the alarm issues, decided once per process.
+
+    On 10 December the commit token was re-scoped and kept Issues access on the public scheduler
+    repo but lost it on the private lab repo, so every alarm after that printed "could not be
+    raised" and reached nobody. Rather than go quiet, an alarm falls back to the repo the token can
+    still write, with a body that carries no private data; the private repo takes over again the
+    moment the token can write there.
+    """
+    if _target_cache:
+        return _target_cache[0]
+    probe = probe or api
+    try:
+        probe("/repos/%s/issues?state=open&per_page=1" % LAB_REPO)
+        _target_cache.append((LAB_REPO, False))
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 404):
+            raise
+        print("ALARM channel: the private repo's issues are not writable with this token (%d), "
+              "falling back to %s with a public-safe body" % (exc.code, SCHED_REPO), flush=True)
+        _target_cache.append((SCHED_REPO, True))
+    return _target_cache[0]
+
+
 def _open_issue(title):
-    q = "/repos/%s/issues?state=open&per_page=100" % LAB_REPO
+    repo, _public = _issues_target()
+    q = "/repos/%s/issues?state=open&per_page=100" % repo
     for issue in api(q):
         if issue.get("title") == title and "pull_request" not in issue:
             return issue
@@ -143,17 +174,31 @@ def _open_issue(title):
 
 
 def _last_comment_age(issue):
-    comments = api("/repos/%s/issues/%s/comments?per_page=100" % (LAB_REPO, issue["number"]))
+    repo, _public = _issues_target()
+    comments = api("/repos/%s/issues/%s/comments?per_page=100" % (repo, issue["number"]))
     if not comments:
         return None
     last = datetime.fromisoformat(comments[-1]["created_at"].replace("Z", "+00:00"))
     return (_now() - last).total_seconds()
 
 
-def shout(kind, title, lines, force=False):
-    """Open (or bump) the alarm issue. Returns (action, url)."""
+def shout(kind, title, lines, force=False, public_lines=None):
+    """Open (or bump) the alarm issue. Returns (action, url).
+
+    `public_lines` is what the body says when the alarm has to land in the public repo: pass only
+    counts and store names there. Without it the public body names the alarm and points at the run
+    log, and never repeats anything the caller handed us for the private issue.
+    """
+    repo, public_only = _issues_target()
     title = "%s %s" % (ALARM_TITLE_PREFIX, title)
-    body = "\n".join(lines) + "\n\n_%s, alarm `%s` fired %s_" % ("el-shabka collector", kind, _stamp())
+    if public_only:
+        body = "\n".join(public_lines or [
+            "The collector loop raised this alarm; the details are in the run log of the job that "
+            "fired it.",
+        ])
+    else:
+        body = "\n".join(lines)
+    body += "\n\n_%s, alarm `%s` fired %s_" % ("el-shabka collector", kind, _stamp())
     try:
         existing = _open_issue(title)
         if existing:
@@ -162,10 +207,10 @@ def shout(kind, title, lines, force=False):
                 print("ALARM %s (still open, issue #%s, %s)" % (kind, existing["number"], existing["html_url"]),
                       flush=True)
                 return "kept", existing["html_url"]
-            api("/repos/%s/issues/%s/comments" % (LAB_REPO, existing["number"]), "POST", {"body": body})
+            api("/repos/%s/issues/%s/comments" % (repo, existing["number"]), "POST", {"body": body})
             print("ALARM %s (bumped issue #%s %s)" % (kind, existing["number"], existing["html_url"]), flush=True)
             return "bumped", existing["html_url"]
-        issue = api("/repos/%s/issues" % LAB_REPO, "POST", {"title": title, "body": body})
+        issue = api("/repos/%s/issues" % repo, "POST", {"title": title, "body": body})
         print("ALARM %s (opened issue #%s %s)" % (kind, issue["number"], issue["html_url"]), flush=True)
         return "opened", issue["html_url"]
     except Exception as exc:  # noqa: BLE001 - the alarm must never stop the collector
@@ -175,7 +220,18 @@ def shout(kind, title, lines, force=False):
 
 def close_test_issue(url):
     number = url.rstrip("/").rsplit("/", 1)[-1]
-    api("/repos/%s/issues/%s" % (LAB_REPO, number), "PATCH", {"state": "closed", "state_reason": "completed"})
+    repo, _public = _issues_target()
+    api("/repos/%s/issues/%s" % (repo, number), "PATCH", {"state": "closed", "state_reason": "completed"})
+
+
+def _alarm_repos():
+    """Every place an alarm issue can live, writable one first.
+
+    Clearing has to cover both, or an issue opened before the token was re-scoped stays open
+    forever, and an alarm that never closes teaches people to ignore alarms.
+    """
+    repo, _public = _issues_target()
+    return [repo] + [r for r in (LAB_REPO, SCHED_REPO) if r != repo]
 
 
 def clear_alarm(kind, match, note=""):
@@ -187,24 +243,26 @@ def clear_alarm(kind, match, note=""):
     Returns the issue numbers it closed; never raises, the collector must keep going.
     """
     closed = []
-    try:
-        for issue in api("/repos/%s/issues?state=open&per_page=100" % LAB_REPO):
-            if "pull_request" in issue:
-                continue
-            title = issue.get("title") or ""
-            if not title.startswith(ALARM_TITLE_PREFIX + " "):
-                continue
-            if not match(title[len(ALARM_TITLE_PREFIX) + 1:]):
-                continue
-            api("/repos/%s/issues/%s/comments" % (LAB_REPO, issue["number"]), "POST",
-                {"body": "Cleared %s: the condition this alarm was opened for is gone now.%s"
-                         % (_stamp(), (" " + note) if note else "")})
-            api("/repos/%s/issues/%s" % (LAB_REPO, issue["number"]), "PATCH",
-                {"state": "closed", "state_reason": "completed"})
-            closed.append(issue["number"])
-    except Exception as exc:  # noqa: BLE001 - closing must never stop the collector
-        print("ALARM %s could not be cleared: %s: %s" % (kind, type(exc).__name__, str(exc)[:120]), flush=True)
-        return closed
+    for repo in _alarm_repos():
+        try:
+            for issue in api("/repos/%s/issues?state=open&per_page=100" % repo):
+                if "pull_request" in issue:
+                    continue
+                title = issue.get("title") or ""
+                if not title.startswith(ALARM_TITLE_PREFIX + " "):
+                    continue
+                if not match(title[len(ALARM_TITLE_PREFIX) + 1:]):
+                    continue
+                api("/repos/%s/issues/%s/comments" % (repo, issue["number"]), "POST",
+                    {"body": "Cleared %s: the condition this alarm was opened for is gone now.%s"
+                             % (_stamp(), (" " + note) if note else "")})
+                api("/repos/%s/issues/%s" % (repo, issue["number"]), "PATCH",
+                    {"state": "closed", "state_reason": "completed"})
+                closed.append(issue["number"])
+        except Exception as exc:  # noqa: BLE001 - closing must never stop the collector
+            print("ALARM %s could not be cleared in %s: %s: %s"
+                  % (kind, repo, type(exc).__name__, str(exc)[:120]), flush=True)
+            continue
     for number in closed:
         print("ALARM %s cleared (closed issue #%s)" % (kind, number), flush=True)
     return closed

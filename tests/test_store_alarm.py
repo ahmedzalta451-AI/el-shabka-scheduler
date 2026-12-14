@@ -28,8 +28,8 @@ class StoreAlarmNotifies(unittest.TestCase):
         self._shout = store_alarm.alerts.shout
         self._clear = store_alarm.alerts.clear_alarm
         self._read_file = store_alarm.lab_run.read_file
-        store_alarm.alerts.shout = lambda kind, title, lines, force=False: (
-            self.shouts.append((kind, title, lines)) or ("opened", "url"))
+        store_alarm.alerts.shout = lambda kind, title, lines, force=False, public_lines=None: (
+            self.shouts.append((kind, title, lines, public_lines)) or ("opened", "url"))
         store_alarm.alerts.clear_alarm = lambda kind, match: (self.clears.append(kind) or [])
         store_alarm.lab_run.read_file = lambda path: None
 
@@ -46,7 +46,7 @@ class StoreAlarmNotifies(unittest.TestCase):
                                  simulate={"365scores": 40}, notify=True)
         self.assertEqual(code, 1)
         self.assertEqual(len(self.shouts), 1)
-        kind, title, lines = self.shouts[0]
+        kind, title, lines, public = self.shouts[0]
         self.assertEqual(kind, "store")
         # the title carries no count: it is the dedupe key, so it must not change per firing
         self.assertNotIn("365scores", title)
@@ -54,6 +54,8 @@ class StoreAlarmNotifies(unittest.TestCase):
         self.assertTrue(any("365scores" in line and "40.0h old" in line for line in lines),
                         "the stale store and its age have to be in the alarm body")
         self.assertEqual(self.clears, [])
+        # the public-repo body keeps the store name and drops the note
+        self.assertTrue(public and "365scores" in public[0])
 
     def test_every_store_ok_closes_the_issue_and_stays_quiet(self):
         code = store_alarm.check(now=NOW, read=lambda spec: stamp(0.1), write=self._write, notify=True)

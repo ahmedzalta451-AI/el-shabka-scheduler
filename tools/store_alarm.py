@@ -124,7 +124,12 @@ def _notify(stale, rows):
             lines.append("")
             lines.append("Judged from the public collector loop: the private repo's store-health "
                          "workflow cannot run while that repo has no Actions minutes.")
-            return alerts.shout("store", STORE_ALARM_TITLE, lines)
+            # store names and ages only: safe for the public repo if the alarm has to land there
+            public = ["%d of %d stores stopped being written: %s" % (
+                len(stale), len(rows),
+                ", ".join("%s (%s)" % (r["store"], "%.0fh" % r["age_h"] if r["age_h"] is not None
+                          else "never") for r in stale))]
+            return alerts.shout("store", STORE_ALARM_TITLE, lines, public_lines=public)
         return alerts.clear_alarm("store", lambda title: title == STORE_ALARM_TITLE)
     except Exception as exc:  # noqa: BLE001 - the alarm must never stop the collector
         print("store alarm could not be raised: %s: %s" % (type(exc).__name__, str(exc)[:120]), flush=True)
