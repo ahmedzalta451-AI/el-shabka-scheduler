@@ -85,6 +85,13 @@ def call(route):
             body = {}
         bits = {"ok": body.get("ok"), "changed": body.get("changed"), "heartbeat": body.get("heartbeat"),
                 "kind": body.get("kind"), "slot": body.get("slot")}
+        # تغطية التشكيلات: نسبة الماتشات اللي معاها تشكيل قبل صافرة البداية، عشان الفوات تبان رقم
+        # في اللوج بدل ما تفضل جوّه الملفات ومحدش شايفها
+        cov = ((body.get("lineups") or {}).get("log") or {}).get("coverage") or {}
+        if cov.get("fixtures"):
+            bits["lineups"] = "%d/%d pre-kickoff" % (cov.get("pre_ok", 0), cov["fixtures"])
+            if cov.get("missed"):
+                bits["missed"] = len(cov["missed"])
         commit = body.get("commit")
         extra = " commit=" + commit[:7] if isinstance(commit, str) else ""
         print("%s %s http=%s t=%.1fs %s%s" % (time.strftime("%H:%M:%SZ", time.gmtime()), route, r.status_code,
