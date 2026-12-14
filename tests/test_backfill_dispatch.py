@@ -304,7 +304,7 @@ class ShoutOnceTests(unittest.TestCase):
         self._api = alerts.api
         self._now = alerts._now
 
-        def fake_api(path, method="GET", body=None):
+        def fake_api(path, method="GET", body=None, token=None):
             self.requests.append((method, path, body))
             if method == "GET" and path.endswith("/issues?state=open&per_page=100"):
                 return [dict(i) for i in self.issues]

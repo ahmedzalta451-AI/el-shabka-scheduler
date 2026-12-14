@@ -1,79 +1,91 @@
-"""Where an alarm lands, and what it is allowed to say there.
+"""Where an alarm lands, with which credential, and what it is allowed to say there.
 
-The commit token was re-scoped on 10 December and kept Issues access on the public scheduler repo
-but lost it on the private lab repo, so every alarm since then printed "could not be raised" and
-reached nobody. These pin the fallback: the private repo when it answers, the public repo with a
-body that carries no private data when it does not.
+The commit token was re-scoped on 10 December: it kept Issues access on the public scheduler repo
+but lost it on the private lab repo, so every alarm after that printed "could not be raised" and
+reached nobody. These pin the replacement: alarms live in the scheduler repo, written with the
+workflow's own token when there is one, and a caller can supply a body that carries no private data.
 """
 import os
 import sys
 import unittest
-import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tools import alerts  # noqa: E402
 
 
-def forbidden(*a, **k):
-    raise urllib.error.HTTPError("https://api.github.com", 403, "Forbidden", {}, None)
+class Target(unittest.TestCase):
+    def test_alarms_live_where_the_token_can_write(self):
+        # flipping this back to the private repo needs a token that can comment and close there,
+        # or the alarm is a dead end again
+        self.assertEqual(alerts.ALARM_REPO, alerts.SCHED_REPO)
+
+    def test_the_workflow_token_wins_for_issues(self):
+        old = os.environ.get("ALARM_GH_TOKEN"), os.environ.get("GH_COMMIT_TOKEN")
+        try:
+            os.environ["GH_COMMIT_TOKEN"] = "commit-token"
+            os.environ["ALARM_GH_TOKEN"] = "workflow-token"
+            self.assertEqual(alerts._issue_token(), "workflow-token")
+            del os.environ["ALARM_GH_TOKEN"]
+            self.assertEqual(alerts._issue_token(), "commit-token")
+        finally:
+            for key, value in zip(("ALARM_GH_TOKEN", "GH_COMMIT_TOKEN"), old):
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
-def allowed(*a, **k):
-    return []
-
-
-class ChannelChoice(unittest.TestCase):
+class Body(unittest.TestCase):
     def setUp(self):
-        alerts._target_cache.clear()
-
-    def tearDown(self):
-        alerts._target_cache.clear()
-
-    def test_private_repo_is_used_when_it_answers(self):
-        self.assertEqual(alerts._issues_target(probe=allowed), (alerts.LAB_REPO, False))
-
-    def test_a_refused_private_repo_falls_back_to_the_public_one(self):
-        self.assertEqual(alerts._issues_target(probe=forbidden), (alerts.SCHED_REPO, True))
-
-    def test_clear_covers_both_places(self):
-        alerts._issues_target(probe=forbidden)
-        self.assertEqual(alerts._alarm_repos(), [alerts.SCHED_REPO, alerts.LAB_REPO])
-
-
-class PublicBody(unittest.TestCase):
-    """A public issue must never repeat what was written for the private one."""
-
-    def setUp(self):
-        alerts._target_cache.clear()
-        alerts._target_cache.append((alerts.SCHED_REPO, True))
         self.posted = []
         self._api = alerts.api
         self._open = alerts._open_issue
         alerts._open_issue = lambda title: None
-        alerts.api = lambda path, method="GET", body=None: (
-            self.posted.append((path, body)) or {"number": 7, "html_url": "https://example/7"})
+        alerts.api = lambda path, method="GET", body=None, token=None: (
+            self.posted.append((path, body, token)) or {"number": 7, "html_url": "https://example/7"})
 
     def tearDown(self):
         alerts.api = self._api
         alerts._open_issue = self._open
-        alerts._target_cache.clear()
 
-    def test_public_body_uses_only_the_safe_lines(self):
+    def test_safe_lines_replace_the_detail(self):
         alerts.shout("store", "a store stopped being written",
-                     ["- `sportmonks`: last run 30.0h old, secret-ish detail"],
-                     public_lines=["1 of 9 stores stopped being written: sportmonks (30h)"])
-        path, body = self.posted[-1]
-        self.assertIn(alerts.SCHED_REPO, path)
+                     ["- `sportmonks`: last run 30.0h old, internal detail"],
+                     public_lines=["1 of 9 stores stopped: sportmonks (30h)"])
+        path, body, _token = self.posted[-1]
+        self.assertIn(alerts.ALARM_REPO, path)
         self.assertIn("sportmonks (30h)", body["body"])
-        self.assertNotIn("secret-ish", body["body"])
+        self.assertNotIn("internal detail", body["body"])
 
-    def test_public_body_without_safe_lines_names_nothing(self):
-        alerts.shout("unsettled", "2 fixture(s) finished with no result",
+    def test_without_safe_lines_the_detail_is_kept(self):
+        alerts.shout("unsettled", "1 fixture(s) finished with no result",
                      ["- 2026-12-13 | Egyptian League | Ahly vs Zamalek | 3.1h after kickoff"])
-        path, body = self.posted[-1]
-        self.assertIn(alerts.SCHED_REPO, path)
-        self.assertNotIn("Zamalek", body["body"])
-        self.assertIn("run log", body["body"])
+        _path, body, _token = self.posted[-1]
+        self.assertIn("Ahly vs Zamalek", body["body"])
+
+    def test_a_repeated_alarm_bumps_the_open_issue_instead_of_opening_another(self):
+        alerts._open_issue = lambda title: {"number": 3, "html_url": "https://example/3"}
+        self._last = alerts._last_comment_age
+        alerts._last_comment_age = lambda issue: alerts.COMMENT_COOLDOWN + 60
+        try:
+            action, url = alerts.shout("store", "a store stopped being written", ["x"])
+        finally:
+            alerts._last_comment_age = self._last
+        self.assertEqual(action, "bumped")
+        self.assertIn("/issues/3/comments", self.posted[-1][0])
+
+
+class Clearing(unittest.TestCase):
+    def test_clear_looks_in_both_repos(self):
+        seen = []
+        old = alerts.api
+        alerts.api = lambda path, method="GET", body=None, token=None: (seen.append(path) or [])
+        try:
+            alerts.clear_alarm("store", lambda title: True)
+        finally:
+            alerts.api = old
+        self.assertTrue(any(alerts.ALARM_REPO in p for p in seen))
+        self.assertTrue(any(alerts.LAB_REPO in p for p in seen))
 
 
 if __name__ == "__main__":

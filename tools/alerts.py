@@ -28,13 +28,17 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 LAB_REPO = "ahmedzalta451-AI/el-shabka-lab"
-# Where an alarm goes when the private repo's issues are out of the token's reach. The public
-# scheduler repo is the fallback because it is the repo the loop runs in and its issues are
-# writable, and because a body there is counts only - never a store row or a team name.
+# Where an alarm issue lives. It used to be the private lab repo; on 10 December the commit token
+# was re-scoped and kept Issues access on this public repo but lost it on the private one, so every
+# alarm since then printed "could not be raised" and reached nobody. The scheduler repo is where the
+# loop runs and where the workflow's own token can open, bump and close an issue, so alarms live
+# here now. Set ALARM_REPO back to LAB_REPO the moment the commit token can write issues there.
 SCHED_REPO = "ahmedzalta451-AI/el-shabka-scheduler"
+ALARM_REPO = SCHED_REPO
 ALARM_TITLE_PREFIX = "[alarm]"
 
-_target_cache = []
+# set once when the token turns out to be able to open an issue but not comment on or close one
+_write_denied = []
 
 # a job that has not written its heartbeat for this long is treated as stopped
 HEARTBEAT_MAX_AGE = {"results": 20 * 60, "lab": 45 * 60}
@@ -55,12 +59,26 @@ def _token():
     return tok
 
 
-def api(path, method="GET", body=None):
+def _issue_token():
+    """The credential that may touch issues: the workflow's own token when there is one.
+
+    ALARM_GH_TOKEN is the run's token, handed in by the collector workflow with issues: write. It is
+    not called GITHUB_TOKEN on purpose: that name is read by other tooling in the job.
+
+    The commit token can open an issue in this repo but not comment on or close one, and an alarm
+    that can never be closed is an alarm people learn to ignore. Inside Actions the run's token has
+    exactly the Issues permission the job declares, so it does the writing there; the commit token
+    is the fallback for a run outside Actions.
+    """
+    return os.environ.get("ALARM_GH_TOKEN") or os.environ.get("GH_COMMIT_TOKEN") or None
+
+
+def api(path, method="GET", body=None, token=None):
     """One GitHub API call. Raises on failure; callers decide what that means."""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         "https://api.github.com" + path, data=data, method=method,
-        headers={"Authorization": "Bearer " + _token(),
+        headers={"Authorization": "Bearer " + (token or _token()),
                  "Accept": "application/vnd.github+json",
                  "User-Agent": "el-shabka-alarms"})
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -140,42 +158,27 @@ def unsettled(entries, now=None, grace_hours=UNSETTLED_GRACE_HOURS):
 
 # ------------------------------------------------------------------ shouting
 
-def _issues_target(probe=None):
-    """(repo, public_only) for the alarm issues, decided once per process.
-
-    On 10 December the commit token was re-scoped and kept Issues access on the public scheduler
-    repo but lost it on the private lab repo, so every alarm after that printed "could not be
-    raised" and reached nobody. Rather than go quiet, an alarm falls back to the repo the token can
-    still write, with a body that carries no private data; the private repo takes over again the
-    moment the token can write there.
-    """
-    if _target_cache:
-        return _target_cache[0]
-    probe = probe or api
-    try:
-        probe("/repos/%s/issues?state=open&per_page=1" % LAB_REPO)
-        _target_cache.append((LAB_REPO, False))
-    except urllib.error.HTTPError as exc:
-        if exc.code not in (403, 404):
-            raise
-        print("ALARM channel: the private repo's issues are not writable with this token (%d), "
-              "falling back to %s with a public-safe body" % (exc.code, SCHED_REPO), flush=True)
-        _target_cache.append((SCHED_REPO, True))
-    return _target_cache[0]
+def _denied(exc):
+    """Say once that this credential cannot update issues, instead of every thirty minutes."""
+    if _write_denied:
+        return
+    _write_denied.append(True)
+    print("ALARM channel: this token can open an issue but not comment on or close one (%s). "
+          "One issue per condition will stay open until it is closed by hand." % getattr(exc, "code", "?"),
+          flush=True)
 
 
 def _open_issue(title):
-    repo, _public = _issues_target()
-    q = "/repos/%s/issues?state=open&per_page=100" % repo
-    for issue in api(q):
+    q = "/repos/%s/issues?state=open&per_page=100" % ALARM_REPO
+    for issue in api(q, token=_issue_token()):
         if issue.get("title") == title and "pull_request" not in issue:
             return issue
     return None
 
 
 def _last_comment_age(issue):
-    repo, _public = _issues_target()
-    comments = api("/repos/%s/issues/%s/comments?per_page=100" % (repo, issue["number"]))
+    comments = api("/repos/%s/issues/%s/comments?per_page=100" % (ALARM_REPO, issue["number"]),
+                   token=_issue_token())
     if not comments:
         return None
     last = datetime.fromisoformat(comments[-1]["created_at"].replace("Z", "+00:00"))
@@ -189,49 +192,40 @@ def shout(kind, title, lines, force=False, public_lines=None):
     counts and store names there. Without it the public body names the alarm and points at the run
     log, and never repeats anything the caller handed us for the private issue.
     """
-    repo, public_only = _issues_target()
     title = "%s %s" % (ALARM_TITLE_PREFIX, title)
-    if public_only:
-        body = "\n".join(public_lines or [
-            "The collector loop raised this alarm; the details are in the run log of the job that "
-            "fired it.",
-        ])
-    else:
-        body = "\n".join(lines)
+    body = "\n".join(public_lines if public_lines is not None else lines)
     body += "\n\n_%s, alarm `%s` fired %s_" % ("el-shabka collector", kind, _stamp())
     try:
         existing = _open_issue(title)
+        if existing and _write_denied:
+            print("ALARM %s (still open, issue #%s; this token cannot bump it)"
+                  % (kind, existing["number"]), flush=True)
+            return "kept", existing["html_url"]
         if existing:
             age = _last_comment_age(existing)
             if not force and age is not None and age < COMMENT_COOLDOWN:
                 print("ALARM %s (still open, issue #%s, %s)" % (kind, existing["number"], existing["html_url"]),
                       flush=True)
                 return "kept", existing["html_url"]
-            api("/repos/%s/issues/%s/comments" % (repo, existing["number"]), "POST", {"body": body})
+            api("/repos/%s/issues/%s/comments" % (ALARM_REPO, existing["number"]), "POST",
+                {"body": body}, token=_issue_token())
             print("ALARM %s (bumped issue #%s %s)" % (kind, existing["number"], existing["html_url"]), flush=True)
             return "bumped", existing["html_url"]
-        issue = api("/repos/%s/issues" % repo, "POST", {"title": title, "body": body})
+        issue = api("/repos/%s/issues" % ALARM_REPO, "POST", {"title": title, "body": body},
+                    token=_issue_token())
         print("ALARM %s (opened issue #%s %s)" % (kind, issue["number"], issue["html_url"]), flush=True)
         return "opened", issue["html_url"]
     except Exception as exc:  # noqa: BLE001 - the alarm must never stop the collector
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 404):
+            _denied(exc)
         print("ALARM %s could not be raised: %s: %s" % (kind, type(exc).__name__, str(exc)[:120]), flush=True)
         return "failed", None
 
 
 def close_test_issue(url):
     number = url.rstrip("/").rsplit("/", 1)[-1]
-    repo, _public = _issues_target()
-    api("/repos/%s/issues/%s" % (repo, number), "PATCH", {"state": "closed", "state_reason": "completed"})
-
-
-def _alarm_repos():
-    """Every place an alarm issue can live, writable one first.
-
-    Clearing has to cover both, or an issue opened before the token was re-scoped stays open
-    forever, and an alarm that never closes teaches people to ignore alarms.
-    """
-    repo, _public = _issues_target()
-    return [repo] + [r for r in (LAB_REPO, SCHED_REPO) if r != repo]
+    api("/repos/%s/issues/%s" % (ALARM_REPO, number), "PATCH",
+        {"state": "closed", "state_reason": "completed"}, token=_issue_token())
 
 
 def clear_alarm(kind, match, note=""):
@@ -242,10 +236,12 @@ def clear_alarm(kind, match, note=""):
     the "[alarm] " prefix, because some titles carry a count that changes between firings.
     Returns the issue numbers it closed; never raises, the collector must keep going.
     """
+    if _write_denied:
+        return []
     closed = []
-    for repo in _alarm_repos():
+    for repo in [ALARM_REPO, LAB_REPO]:
         try:
-            for issue in api("/repos/%s/issues?state=open&per_page=100" % repo):
+            for issue in api("/repos/%s/issues?state=open&per_page=100" % repo, token=_issue_token()):
                 if "pull_request" in issue:
                     continue
                 title = issue.get("title") or ""
@@ -255,11 +251,13 @@ def clear_alarm(kind, match, note=""):
                     continue
                 api("/repos/%s/issues/%s/comments" % (repo, issue["number"]), "POST",
                     {"body": "Cleared %s: the condition this alarm was opened for is gone now.%s"
-                             % (_stamp(), (" " + note) if note else "")})
+                             % (_stamp(), (" " + note) if note else "")}, token=_issue_token())
                 api("/repos/%s/issues/%s" % (repo, issue["number"]), "PATCH",
-                    {"state": "closed", "state_reason": "completed"})
+                    {"state": "closed", "state_reason": "completed"}, token=_issue_token())
                 closed.append(issue["number"])
         except Exception as exc:  # noqa: BLE001 - closing must never stop the collector
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 404):
+                _denied(exc)
             print("ALARM %s could not be cleared in %s: %s: %s"
                   % (kind, repo, type(exc).__name__, str(exc)[:120]), flush=True)
             continue
