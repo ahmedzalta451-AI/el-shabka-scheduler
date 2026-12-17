@@ -36,6 +36,9 @@ LAB_REPO = "ahmedzalta451-AI/el-shabka-lab"
 LAB_URL = "https://github.com/%s.git" % LAB_REPO
 WORK_DIR = os.environ.get("LAB_RUN_DIR", "/tmp/lab-run")
 SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+# The collector workflow runs this loop from the site checkout, so the site's own scripts
+# sit there. A run from anywhere else can point SHABKA_SITE_DIR at one.
+SITE_DIR = os.environ.get("SHABKA_SITE_DIR") or os.getcwd()
 TOKEN_ENV = "GH_COMMIT_TOKEN"
 
 # The credential helper is a shell snippet that reads the token from the environment, so the
@@ -136,6 +139,19 @@ DUE = [
         "cadence_min": 1440,
         "timeout": 1800,
         "add": ["data_private/apifootball", "data/apifootball", "data_private/heartbeat"],
+    },
+    {
+        # Cup results are storage and display only: the ESPN terms we work under do not allow
+        # training on their data, so nothing here reaches the feature table or the model. The
+        # sweep is yesterday .. +3 days, so a late kickoff change is still caught next pass.
+        "name": "copa",
+        "steps": [[os.path.join(SITE_DIR, "tools", "copa_del_rey.py"), "daily"]],
+        "env": {"SHABKA_STORE_ROOT": WORK_DIR, "COPA_WORKERS": "4"},
+        "last": ["data_private/copa/state.json", "last_run"],
+        "rows": ["data_private/copa/state.json", "events"],
+        "cadence_min": 30,
+        "timeout": 600,
+        "add": ["data_private/copa", "data/copa"],
     },
     {
         # Not a collector: it points the store-backup ref at the current main, which is the second
