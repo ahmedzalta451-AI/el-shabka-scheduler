@@ -41,6 +41,7 @@ STORES = [
     ("feature_table", ["data_private/feature_table/_runs.jsonl", "run_at"], 48, "rebuilt from the raw stores"),
     ("store_backup", ["data_private/heartbeat/store_backup.json", "run_at"], 36, "the backup ref"),
     ("lab", ["data_private/heartbeat/lab.json", "last_run_utc"], 3, "the site's own lab cron"),
+    ("copa", ["data_private/copa/state.json", "last_run"], 8, "cup results, storage and display only"),
 ]
 
 STATE_PATH = "data_private/heartbeat/store_alarm.json"
