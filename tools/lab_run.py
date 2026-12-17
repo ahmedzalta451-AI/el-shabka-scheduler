@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts  # noqa: E402 - lives next to this script
 
 LAB_REPO = "ahmedzalta451-AI/el-shabka-lab"
+SITE_REPO = "ahmedzalta451-AI/el-shabka-predictions"
 LAB_URL = "https://github.com/%s.git" % LAB_REPO
 WORK_DIR = os.environ.get("LAB_RUN_DIR", "/tmp/lab-run")
 SELF_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -149,6 +150,7 @@ DUE = [
         "cadence_min": 30,
         "timeout": 600,
         "add": ["data_private/copa", "data/copa"],
+        "mirror": ["data/copa/matches.csv"],
     },
     {
         # Not a collector: it points the store-backup ref at the current main, which is the second
@@ -327,6 +329,35 @@ def _api(method, path, body=None):
     return json.loads(raw) if raw.strip() else {}
 
 
+
+def mirror_to_site(path, message):
+    """Copy one file from the lab clone into the site repo, only when it changed.
+
+    The cup page reads data/copa/matches.csv from the site checkout, and the collector writes it
+    here. Without this the page would keep showing whatever was bundled at the last deploy.
+    Never raises: a mirror that fails must not fail the collector that produced the data.
+    """
+    try:
+        with open(os.path.join(WORK_DIR, path), encoding="utf-8") as fh:
+            text = fh.read()
+        cur = _api("GET", "/repos/%s/contents/%s" % (SITE_REPO, path))
+        same = False
+        if cur.get("content"):
+            same = base64.b64decode(cur["content"]).decode("utf-8", "replace") == text
+        if same:
+            return None
+        body = {"message": message, "content": base64.b64encode(text.encode("utf-8")).decode(),
+                "branch": "main"}
+        if cur.get("sha"):
+            body["sha"] = cur["sha"]
+        res = _api("PUT", "/repos/%s/contents/%s" % (SITE_REPO, path), body)
+        return ((res.get("commit") or {}).get("sha") or "")[:7]
+    except Exception as exc:  # noqa: BLE001 - the store is already written and pushed
+        print("mirror %s to the site failed: %s: %s" % (path, type(exc).__name__, str(exc)[:120]),
+              flush=True)
+        return None
+
+
 def backup_ref():
     """Point the store-backup ref at main. Returns the sha it now holds."""
     head = _api("GET", "/repos/%s/git/ref/heads/main" % LAB_REPO) or {}
@@ -455,6 +486,12 @@ def run_one(job, now=None):
         if code == 0:
             write_meta(job)
         sha = commit_and_push(job) if code == 0 else None
+        if code == 0 and job.get("mirror"):
+            for path in job["mirror"]:
+                mirrored = mirror_to_site(path, "%s: %s" % (job["name"], os.path.basename(path)))
+                if mirrored:
+                    print("%s lab %s mirrored %s to the site @%s"
+                          % (stamp(now), job["name"], path, mirrored), flush=True)
         after = read_value(job.get("rows"))
         took = time.time() - started
         if code == 0:
