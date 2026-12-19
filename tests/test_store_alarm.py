@@ -125,20 +125,36 @@ class StoreAlarmFreshness(unittest.TestCase):
             entries.append({"date": pending, "result": None})
         return lambda path: ('{"entries": %s}' % json.dumps(entries) if path.endswith("record.json") else None)
 
-    def test_a_table_behind_our_own_record_shouts(self):
-        # four days between the newest row and the newest finished match: the Dec 18 case
-        code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
-                                 read_local=self._record("2026-12-18"), notify=True)
+    def _source(self, newest):
+        """The date the source files themselves publish."""
+        from datetime import date as _date
+        y, m, d = (int(x) for x in newest.split("-"))
+        return lambda now=None: _date(y, m, d)
+
+    def test_a_table_one_day_behind_the_source_shouts(self):
+        # the Dec 18 case: the source had the 18th, the table's newest row was the 17th
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-17"), write=self._write,
+                                 read_local=self._record("2026-12-18"), notify=True,
+                                 fetch_newest=self._source("2026-12-18"))
         self.assertEqual(code, 1)
         kinds = [s[0] for s in self.shouts]
         self.assertIn("freshness", kinds)
         fresh = [s for s in self.shouts if s[0] == "freshness"][0]
-        self.assertTrue(any("behind our own record" in line for line in fresh[2]))
+        self.assertTrue(any("source has published" in line for line in fresh[2]))
         self.assertNotIn("2026-12-18", fresh[1], "the title is the dedupe key and carries no numbers")
 
-    def test_a_table_one_day_behind_is_not_an_alarm(self):
+    def test_a_table_level_with_the_source_is_quiet(self):
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-18"), write=self._write,
+                                 read_local=self._record("2026-12-18"), notify=True,
+                                 fetch_newest=self._source("2026-12-18"))
+        self.assertEqual(code, 0)
+        self.assertEqual([s for s in self.shouts if s[0] == "freshness"], [])
+
+    def test_a_source_behind_our_record_is_not_an_alarm(self):
+        # ESPN can know a result a day before football-data writes it: that gap is not our failure
         code = store_alarm.check(now=NOW, read=self._read("2026-12-17"), write=self._write,
-                                 read_local=self._record("2026-12-18", pending="2026-12-19"), notify=True)
+                                 read_local=self._record("2026-12-19"), notify=True,
+                                 fetch_newest=self._source("2026-12-17"))
         self.assertEqual(code, 0)
         self.assertEqual([s for s in self.shouts if s[0] == "freshness"], [])
 
@@ -151,20 +167,23 @@ class StoreAlarmFreshness(unittest.TestCase):
         fresh = [s for s in self.shouts if s[0] == "freshness"][0]
         self.assertTrue(any("football-data.co.uk" in line for line in fresh[2]))
 
-    def test_a_missing_record_leaves_the_comparison_unjudged(self):
-        code = store_alarm.check(now=NOW, read=self._read("2026-12-17"), write=self._write,
-                                 read_local=lambda path: None, notify=True)
-        self.assertEqual(code, 0, "no record to compare against is not evidence of a stall")
+    def test_a_missing_source_date_leaves_the_comparison_unjudged(self):
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                                 read_local=lambda path: None, notify=True,
+                                 fetch_newest=lambda now=None: None)
+        self.assertEqual(code, 0, "no source date to compare against is not evidence of a stall")
 
     def test_the_verdict_is_recorded_in_the_state_file(self):
         store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
-                          read_local=self._record("2026-12-18"), notify=True)
+                          read_local=self._record("2026-12-18"), notify=True,
+                          fetch_newest=self._source("2026-12-18"))
         self.assertTrue(self.written)
         record = json.loads(self.written[-1][1])
         self.assertEqual(record["state"], "stale")
         self.assertTrue(record["fresh_stale"])
         self.assertEqual(record["freshness"]["table_newest"], "2026-12-14")
         self.assertEqual(record["freshness"]["gap_h"], 96.0)
+        self.assertEqual(record["freshness"]["source_newest_day"], "2026-12-18")
 
 
 if __name__ == "__main__":
