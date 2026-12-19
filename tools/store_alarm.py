@@ -15,13 +15,23 @@ Two things come out of every check:
 
 No issues, no workflow files: the token we hold can write contents and cannot touch either.
 
+A second judgement rides the same check: freshness. Every store stamp can be fresh while the data
+behind it has stopped growing, because the source it reads has stopped publishing. That is what
+happened on 18 December: the feature table's own run stamp was minutes old while its newest match
+was the 17th, because football-data.co.uk's five league files had not been rewritten since the 14th.
+So freshness is judged on dates, not on run stamps: the newest date in the table against the newest
+finished match in our own record, and the source's own Last-Modified stamp.
+
   python tools/store_alarm.py check                 -> judge every store, record the verdict
   python tools/store_alarm.py check --dry-run       -> judge, print, write nothing
   python tools/store_alarm.py check --simulate egyptian_league=9
                                                     -> pretend that store is 9 hours old
 """
+import email.utils
 import json
+import os
 import sys
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import alerts
@@ -50,6 +60,19 @@ STATE_PATH = "data_private/heartbeat/store_alarm.json"
 STORE_ALARM_TITLE = "a store stopped being written"
 # a store that is already stale gets its record refreshed this often, so the file keeps a current age
 REFRESH_MINUTES = 60
+
+# ---- freshness -------------------------------------------------------------------------------
+# The table that feeds the model, the public record it is judged against, and the source whose own
+# stamp explains a stall. A gap over the limit is an alarm even when every store stamp is fresh.
+FRESH_TABLE_META = "data_private/heartbeat/feature_table.meta.json"
+FRESH_RECORD = os.path.join(os.environ.get("SHABKA_SITE_DIR") or ".", "data", "record.json")
+FRESH_LIMIT_H = 48
+SOURCE_URL = "https://www.football-data.co.uk/mmz4281/2627/%s.csv"
+SOURCE_LEAGUES = ("E0", "SP1", "I1", "D1", "F1")
+# the source's Last-Modified is a network read: keep it, do not ask on every half-hour pass
+SOURCE_RECHECK_H = 6
+# its own title, so this alarm neither merges with a stopped store nor hides behind one
+STALE_DATA_TITLE = "a store's data went stale"
 
 
 def iso(dt):
@@ -94,11 +117,131 @@ def _previous():
         return None
 
 
-def _should_write(previous, stale_names, now):
+def day(value):
+    """A calendar day from '2026-12-18' or from a full stamp; None when it cannot be read."""
+    text = str(value or "").strip()[:10]
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _read_local(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _newest_finished(raw):
+    """The newest match day in our public record that already carries a final score."""
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        return None
+    best = None
+    for entry in data.get("entries") or []:
+        if not (entry.get("result") or {}).get("res"):
+            continue
+        when = day(entry.get("date"))
+        if when and (best is None or when > best):
+            best = when
+    return best
+
+
+def _table_newest(read=None):
+    read = read or lab_run.read_file
+    try:
+        meta = json.loads(read(FRESH_TABLE_META) or "{}")
+    except ValueError:
+        return None, None
+    return day(meta.get("newest_record")), meta.get("rows")
+
+
+def source_last_moved(now=None, opener=None):
+    """The newest Last-Modified across the five league result files, or None if unreachable.
+
+    A cache-buster is on the URL because the same host answers a cached copy to a plain repeat
+    request; the stamp we want is the origin's, not an edge's.
+    """
+    now = now or datetime.now(timezone.utc)
+    opener = opener or urllib.request.urlopen
+    best = None
+    for league in SOURCE_LEAGUES:
+        url = (SOURCE_URL % league) + "?cb=%d" % int(now.timestamp())
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; el-shabka-lab)"})
+            with opener(request, timeout=20) as response:
+                stamp = response.headers.get("Last-Modified")
+        except Exception:  # noqa: BLE001 - an unreachable source is not a verdict on the data
+            continue
+        if not stamp:
+            continue
+        try:
+            moved = email.utils.parsedate_to_datetime(stamp).astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        if best is None or moved > best:
+            best = moved
+    return best
+
+
+def freshness(now=None, read=None, read_local=None, fetch=None, previous=None):
+    """Is the table still taking new data, and if not, has its source stopped publishing?
+
+    Judged on dates only: the newest row in the table against the newest finished match in our own
+    record, plus the source's own Last-Modified when we are allowed to ask for it. A missing record
+    file leaves the comparison unjudged rather than guessed.
+    """
+    now = now or datetime.now(timezone.utc)
+    read_local = read_local or _read_local
+    table_day, rows = _table_newest(read=read)
+    record_day = _newest_finished(read_local(FRESH_RECORD))
+    gap_h = None
+    if table_day and record_day:
+        gap_h = round((record_day - table_day).total_seconds() / 3600, 1)
+
+    prior = (previous or {}).get("freshness") or {}
+    moved = parse(prior.get("source_last_moved"))
+    checked = parse(prior.get("source_checked_at"))
+    if fetch and (checked is None or (now - checked) > timedelta(hours=SOURCE_RECHECK_H)):
+        fetched = fetch(now=now)
+        if fetched:
+            moved, checked = fetched, now
+    source_age_h = round((now - moved).total_seconds() / 3600, 1) if moved else None
+
+    reasons = []
+    if gap_h is not None and gap_h > FRESH_LIMIT_H:
+        reasons.append("the table is %.1fh behind our own record (newest row %s, newest finished match %s)"
+                       % (gap_h, table_day.date(), record_day.date()))
+    if source_age_h is not None and source_age_h > FRESH_LIMIT_H:
+        reasons.append("football-data.co.uk has not rewritten its five league files for %.1fh (last %s)"
+                       % (source_age_h, moved.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    return {
+        "table_newest": table_day.strftime("%Y-%m-%d") if table_day else None,
+        "rows": rows,
+        "record_newest": record_day.strftime("%Y-%m-%d") if record_day else None,
+        "gap_h": gap_h,
+        "source_last_moved": moved.strftime("%Y-%m-%dT%H:%M:%SZ") if moved else None,
+        "source_checked_at": checked.strftime("%Y-%m-%dT%H:%M:%SZ") if checked else None,
+        "source_age_h": source_age_h,
+        "stale": bool(reasons),
+        "reasons": reasons,
+    }
+
+
+def _should_write(previous, stale_names, now, fresh=None):
     if previous is None:
         return True
     if sorted(previous.get("stale") or []) != sorted(stale_names):
         return True
+    if fresh is not None:
+        before = previous.get("freshness") or {}
+        if bool(before.get("stale")) != bool(fresh.get("stale")):
+            return True
+        if (before.get("table_newest") or None) != (fresh.get("table_newest") or None):
+            return True
     if not stale_names:
         return False
     checked = parse(previous.get("checked_at"))
@@ -137,11 +280,35 @@ def _notify(stale, rows):
         return None
 
 
-def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=True):
+def _notify_freshness(fresh, previous=None):
+    """Say the data stopped growing, on the same alarm path, under its own title."""
+    try:
+        if fresh.get("stale"):
+            lines = ["The table stopped taking new data while every collector kept running:", ""]
+            lines += ["- " + reason for reason in fresh["reasons"]]
+            lines.append("")
+            lines.append("Newest row in the table: %s. Newest finished match in our own record: %s."
+                         % (fresh.get("table_newest"), fresh.get("record_newest")))
+            public = ["the feature table stopped growing: newest row %s, newest finished match in our record %s"
+                      % (fresh.get("table_newest"), fresh.get("record_newest"))]
+            return alerts.shout("freshness", STALE_DATA_TITLE, lines, public_lines=public)
+        if (previous or {}).get("fresh_stale"):
+            return alerts.clear_alarm("freshness", lambda title: title == STALE_DATA_TITLE)
+        return None
+    except Exception as exc:  # noqa: BLE001 - the alarm must never stop the collector
+        print("freshness alarm could not be raised: %s: %s" % (type(exc).__name__, str(exc)[:120]), flush=True)
+        return None
+
+
+def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=True,
+          fetch_source=False, fetch=None, read_local=None):
     """Judge every store, say so in one line per stopped store, and record the verdict."""
     now = now or datetime.now(timezone.utc)
+    previous = None if dry_run else _previous()
     rows = judge(now, read=read, simulate=simulate)
     stale = [r for r in rows if r["stale"]]
+    fresh = freshness(now, read=read, read_local=read_local, previous=previous,
+                      fetch=(fetch or source_last_moved) if (fetch or fetch_source) else None)
     for r in stale:
         print("%s store ALARM %s: last run %s, limit %dh, %s"
               % (lab_run.stamp(now), r["store"],
@@ -154,20 +321,29 @@ def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=
     else:
         print("%s store check: %d stores ok" % (lab_run.stamp(now), len(rows)), flush=True)
 
+    if fresh.get("stale"):
+        print("%s freshness ALARM: %s" % (lab_run.stamp(now), "; ".join(fresh["reasons"])), flush=True)
+    elif fresh.get("table_newest") or fresh.get("source_last_moved"):
+        print("%s freshness: table %s, record %s, gap %s, source last moved %s"
+              % (lab_run.stamp(now), fresh.get("table_newest") or "?", fresh.get("record_newest") or "?",
+                 "%.1fh" % fresh["gap_h"] if fresh.get("gap_h") is not None else "?",
+                 fresh.get("source_last_moved") or "not asked"), flush=True)
+
     if not dry_run:
-        previous = _previous()
-        if _should_write(previous, [r["store"] for r in stale], now):
+        if _should_write(previous, [r["store"] for r in stale], now, fresh):
             names = [r["store"] for r in stale]
             same_as_before = bool(previous) and sorted(previous.get("stale") or []) == sorted(names)
             record = {
                 "checked_at": iso(now),
-                "state": "stale" if stale else "ok",
+                "state": "stale" if (stale or fresh.get("stale")) else "ok",
                 "stale": names,
+                "fresh_stale": bool(fresh.get("stale")),
                 "first_seen": ((previous or {}).get("first_seen") if same_as_before else iso(now))
                 if stale else None,
                 "stores": {r["store"]: {"last": r["last"], "age_h": r["age_h"], "limit_h": r["limit_h"]}
                            for r in rows},
                 "simulated": sorted(simulate or {}),
+                "freshness": fresh,
             }
             message = ("store alarm: %s stopped (%s)" % (len(stale), ", ".join(r["store"] for r in stale))
                        if stale else "store alarm: every store is writing")
@@ -175,7 +351,8 @@ def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=
                                         message)
         if notify:
             _notify(stale, rows)
-    return 1 if stale else 0
+            _notify_freshness(fresh, previous)
+    return 1 if (stale or fresh.get("stale")) else 0
 
 
 def main(argv=None):

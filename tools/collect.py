@@ -389,9 +389,11 @@ def run_alarms(heartbeat=True, results=True, stores=False):
         # A store that stops being written is the failure the private repo's store-health workflow
         # used to catch, and that workflow cannot run any more (the repo has no Actions minutes, so
         # every run there starts zero steps). The judgement lives in the lab repo's store_health.py;
-        # store_alarm.py asks the same question from here, where the loop is already awake.
+        # store_alarm.py asks the same question from here, where the loop is already awake. It also
+        # judges freshness (newest table row against our own record, and the source's Last-Modified),
+        # because a store can keep a fresh run stamp while its data has stopped growing.
         try:
-            store_alarm.check()
+            store_alarm.check(fetch_source=True)
         except Exception as exc:  # noqa: BLE001
             print("%s store alarm failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
                                                      type(exc).__name__, str(exc)[:120]), flush=True)

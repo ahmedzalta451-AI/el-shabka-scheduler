@@ -5,6 +5,7 @@ the judgement moved into the public loop. What is pinned here is the part that w
 a stale store opens one alarm issue through the loop's own alarm path, a recovery closes it, and a
 dry run stays quiet.
 """
+import json
 import os
 import sys
 import unittest
@@ -78,6 +79,92 @@ class StoreAlarmNotifies(unittest.TestCase):
         code = store_alarm.check(now=NOW, read=lambda spec: stamp(0.1), write=self._write,
                                  simulate={"fotmob": 30}, notify=True)
         self.assertEqual(code, 1, "a failed alarm must not change the verdict")
+
+
+class StoreAlarmFreshness(unittest.TestCase):
+    """A store can keep a fresh run stamp while the data behind it stops growing.
+
+    On 18 December every store was "ok" and the feature table's own run stamp was minutes old, yet
+    its newest match was the 17th because football-data.co.uk had not rewritten its five league
+    files since the 14th. Freshness is judged on dates, and it raises its own alarm.
+    """
+
+    def setUp(self):
+        self.shouts = []
+        self.clears = []
+        self.written = []
+        self._shout = store_alarm.alerts.shout
+        self._clear = store_alarm.alerts.clear_alarm
+        self._read_file = store_alarm.lab_run.read_file
+        store_alarm.alerts.shout = lambda kind, title, lines, force=False, public_lines=None: (
+            self.shouts.append((kind, title, lines, public_lines)) or ("opened", "url"))
+        store_alarm.alerts.clear_alarm = lambda kind, match: (self.clears.append(kind) or [])
+        store_alarm.lab_run.read_file = lambda path: None
+
+    def tearDown(self):
+        store_alarm.alerts.shout = self._shout
+        store_alarm.alerts.clear_alarm = self._clear
+        store_alarm.lab_run.read_file = self._read_file
+
+    def _write(self, path, text, message):
+        self.written.append((path, text, message))
+
+    def _read(self, newest):
+        """Store specs are [path, key] pairs and get a fresh stamp; the meta file gets the date."""
+        def read(spec):
+            if isinstance(spec, (list, tuple)):
+                return stamp(0.1)
+            if str(spec).endswith("feature_table.meta.json"):
+                return '{"rows": 43348, "newest_record": "%s"}' % newest
+            return None
+        return read
+
+    def _record(self, newest_finished, pending=None):
+        entries = [{"date": newest_finished, "result": {"res": "H"}}]
+        if pending:
+            entries.append({"date": pending, "result": None})
+        return lambda path: ('{"entries": %s}' % json.dumps(entries) if path.endswith("record.json") else None)
+
+    def test_a_table_behind_our_own_record_shouts(self):
+        # four days between the newest row and the newest finished match: the Dec 18 case
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                                 read_local=self._record("2026-12-18"), notify=True)
+        self.assertEqual(code, 1)
+        kinds = [s[0] for s in self.shouts]
+        self.assertIn("freshness", kinds)
+        fresh = [s for s in self.shouts if s[0] == "freshness"][0]
+        self.assertTrue(any("behind our own record" in line for line in fresh[2]))
+        self.assertNotIn("2026-12-18", fresh[1], "the title is the dedupe key and carries no numbers")
+
+    def test_a_table_one_day_behind_is_not_an_alarm(self):
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-17"), write=self._write,
+                                 read_local=self._record("2026-12-18", pending="2026-12-19"), notify=True)
+        self.assertEqual(code, 0)
+        self.assertEqual([s for s in self.shouts if s[0] == "freshness"], [])
+
+    def test_a_frozen_source_is_named_as_the_cause(self):
+        frozen = NOW - timedelta(days=4)
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                                 read_local=self._record("2026-12-18"), notify=True,
+                                 fetch=lambda now=None: frozen)
+        self.assertEqual(code, 1)
+        fresh = [s for s in self.shouts if s[0] == "freshness"][0]
+        self.assertTrue(any("football-data.co.uk" in line for line in fresh[2]))
+
+    def test_a_missing_record_leaves_the_comparison_unjudged(self):
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-17"), write=self._write,
+                                 read_local=lambda path: None, notify=True)
+        self.assertEqual(code, 0, "no record to compare against is not evidence of a stall")
+
+    def test_the_verdict_is_recorded_in_the_state_file(self):
+        store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                          read_local=self._record("2026-12-18"), notify=True)
+        self.assertTrue(self.written)
+        record = json.loads(self.written[-1][1])
+        self.assertEqual(record["state"], "stale")
+        self.assertTrue(record["fresh_stale"])
+        self.assertEqual(record["freshness"]["table_newest"], "2026-12-14")
+        self.assertEqual(record["freshness"]["gap_h"], 96.0)
 
 
 if __name__ == "__main__":
