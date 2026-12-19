@@ -20,7 +20,8 @@ behind it has stopped growing, because the source it reads has stopped publishin
 happened on 18 December: the feature table's own run stamp was minutes old while its newest match
 was the 17th, because football-data.co.uk's five league files had not been rewritten since the 14th.
 So freshness is judged on dates, not on run stamps: the newest date in the table against the newest
-finished match in our own record, and the source's own Last-Modified stamp.
+date the source itself has published, plus the source's own Last-Modified stamp. Comparing against
+our own record would fire whenever the source is simply behind, which is the source alarm's job.
 
   python tools/store_alarm.py check                 -> judge every store, record the verdict
   python tools/store_alarm.py check --dry-run       -> judge, print, write nothing
@@ -67,6 +68,10 @@ REFRESH_MINUTES = 60
 FRESH_TABLE_META = "data_private/heartbeat/feature_table.meta.json"
 FRESH_RECORD = os.path.join(os.environ.get("SHABKA_SITE_DIR") or ".", "data", "record.json")
 FRESH_LIMIT_H = 48
+# The table is rebuilt every six hours and the source writes its results the same evening, so a
+# table that is a whole day behind what the source already published has missed a rebuild: that
+# is the silent failure this half of the alarm exists for. Same-day is never a gap (both are dates).
+FRESH_GAP_H = 24
 SOURCE_URL = "https://www.football-data.co.uk/mmz4281/2627/%s.csv"
 SOURCE_LEAGUES = ("E0", "SP1", "I1", "D1", "F1")
 # the source's Last-Modified is a network read: keep it, do not ask on every half-hour pass
@@ -187,7 +192,39 @@ def source_last_moved(now=None, opener=None):
     return best
 
 
-def freshness(now=None, read=None, read_local=None, fetch=None, previous=None):
+def source_newest_day(now=None, opener=None):
+    """The newest match date the five league files actually publish, or None if unreachable.
+
+    The table is judged against this, not against our own record: the record moves with ESPN and can
+    know a result a day before football-data writes it, and an alarm that fires on that gap is noise.
+    What we care about is our build falling behind what the source has already published.
+    """
+    now = now or datetime.now(timezone.utc)
+    opener = opener or urllib.request.urlopen
+    best = None
+    for league in SOURCE_LEAGUES:
+        url = (SOURCE_URL % league) + "?cb=%d" % int(now.timestamp())
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; el-shabka-lab)"})
+            with opener(request, timeout=20) as response:
+                raw = response.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - an unreachable source is not a verdict on the data
+            continue
+        for line in reversed(raw.splitlines()):
+            cells = line.split(",")
+            if len(cells) < 2:
+                continue
+            try:
+                when = datetime.strptime(cells[1].strip(), "%d/%m/%Y").date()
+            except ValueError:
+                continue
+            if best is None or when > best:
+                best = when
+            break
+    return best
+
+
+def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, fetch_newest=None):
     """Is the table still taking new data, and if not, has its source stopped publishing?
 
     Judged on dates only: the newest row in the table against the newest finished match in our own
@@ -198,9 +235,21 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None):
     read_local = read_local or _read_local
     table_day, rows = _table_newest(read=read)
     record_day = _newest_finished(read_local(FRESH_RECORD))
+
+    prior = (previous or {}).get("freshness") or {}
+    published = parse(prior.get("source_newest_day"))
+    published_checked = parse(prior.get("source_newest_checked_at"))
+    if fetch_newest and (published_checked is None or (now - published_checked) > timedelta(hours=SOURCE_RECHECK_H)):
+        got = fetch_newest(now=now)
+        if isinstance(got, tuple):
+            got = got[0]
+        if isinstance(got, datetime):
+            got = got.date()
+        if got:
+            published, published_checked = got, now
     gap_h = None
-    if table_day and record_day:
-        gap_h = round((record_day - table_day).total_seconds() / 3600, 1)
+    if table_day and published:
+        gap_h = round((published - table_day.date()).total_seconds() / 3600, 1)
 
     prior = (previous or {}).get("freshness") or {}
     moved = parse(prior.get("source_last_moved"))
@@ -212,9 +261,9 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None):
     source_age_h = round((now - moved).total_seconds() / 3600, 1) if moved else None
 
     reasons = []
-    if gap_h is not None and gap_h > FRESH_LIMIT_H:
-        reasons.append("the table is %.1fh behind our own record (newest row %s, newest finished match %s)"
-                       % (gap_h, table_day.date(), record_day.date()))
+    if gap_h is not None and gap_h >= FRESH_GAP_H:
+        reasons.append("the table is %.1fh behind what the source has published (newest row %s, source newest %s)"
+                       % (gap_h, table_day.date(), published))
     if source_age_h is not None and source_age_h > FRESH_LIMIT_H:
         reasons.append("football-data.co.uk has not rewritten its five league files for %.1fh (last %s)"
                        % (source_age_h, moved.strftime("%Y-%m-%dT%H:%M:%SZ")))
@@ -222,6 +271,8 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None):
         "table_newest": table_day.strftime("%Y-%m-%d") if table_day else None,
         "rows": rows,
         "record_newest": record_day.strftime("%Y-%m-%d") if record_day else None,
+        "source_newest_day": published.strftime("%Y-%m-%d") if published else None,
+        "source_newest_checked_at": published_checked.strftime("%Y-%m-%dT%H:%M:%SZ") if published_checked else None,
         "gap_h": gap_h,
         "source_last_moved": moved.strftime("%Y-%m-%dT%H:%M:%SZ") if moved else None,
         "source_checked_at": checked.strftime("%Y-%m-%dT%H:%M:%SZ") if checked else None,
@@ -301,14 +352,15 @@ def _notify_freshness(fresh, previous=None):
 
 
 def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=True,
-          fetch_source=False, fetch=None, read_local=None):
+          fetch_source=False, fetch=None, read_local=None, fetch_newest=None):
     """Judge every store, say so in one line per stopped store, and record the verdict."""
     now = now or datetime.now(timezone.utc)
     previous = None if dry_run else _previous()
     rows = judge(now, read=read, simulate=simulate)
     stale = [r for r in rows if r["stale"]]
     fresh = freshness(now, read=read, read_local=read_local, previous=previous,
-                      fetch=(fetch or source_last_moved) if (fetch or fetch_source) else None)
+                      fetch=(fetch or source_last_moved) if (fetch or fetch_source) else None,
+                      fetch_newest=(fetch_newest or source_newest_day) if (fetch_newest or fetch_source) else None)
     for r in stale:
         print("%s store ALARM %s: last run %s, limit %dh, %s"
               % (lab_run.stamp(now), r["store"],
@@ -324,8 +376,9 @@ def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=
     if fresh.get("stale"):
         print("%s freshness ALARM: %s" % (lab_run.stamp(now), "; ".join(fresh["reasons"])), flush=True)
     elif fresh.get("table_newest") or fresh.get("source_last_moved"):
-        print("%s freshness: table %s, record %s, gap %s, source last moved %s"
-              % (lab_run.stamp(now), fresh.get("table_newest") or "?", fresh.get("record_newest") or "?",
+        print("%s freshness: table %s, source newest %s, gap %s, source last moved %s"
+              % (lab_run.stamp(now), fresh.get("table_newest") or "?",
+                 fresh.get("source_newest_day") or "?",
                  "%.1fh" % fresh["gap_h"] if fresh.get("gap_h") is not None else "?",
                  fresh.get("source_last_moved") or "not asked"), flush=True)
 
