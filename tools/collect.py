@@ -22,7 +22,8 @@ that stops, a retrain that fails (it used to count as "handled today" and cost a
 and a fixture that kicked off hours ago with no result.
 """
 import base64, hashlib, io, os, subprocess, sys, time, json, secrets, contextlib, urllib.error, urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 os.environ["CRON_SECRET"] = secrets.token_urlsafe(24)
 sys.path.insert(0, os.getcwd())
@@ -49,6 +50,15 @@ RETRAIN_WORKFLOW = "retrain.yml"
 RETRAIN_SLOT_UTC = (1, 30)  # daily retrain slot, UTC
 RETRAIN_CHECK_EVERY = 600  # seconds between checks inside one process
 _retrain_checked = [0.0]
+
+# The user's slot is 19:00 Cairo. This is 17:00Z in winter and stays local across DST.
+FIXTURE_REFRESH_TZ = ZoneInfo("Africa/Cairo")
+FIXTURE_REFRESH_SLOT_LOCAL = (19, 0)
+FIXTURE_REFRESH_WINDOW_MINUTES = 15
+FIXTURE_REFRESH_MAX_ATTEMPTS = 2
+_fixture_refresh_done_day = [None]
+_fixture_refresh_attempt_day = [None]
+_fixture_refresh_attempts = [0]
 
 BACKFILL_REPO = "ahmedzalta451-AI/el-shabka-lab"
 BACKFILL_WORKFLOW = "fotmob-backfill.yml"
@@ -233,6 +243,235 @@ def maybe_retrain():
             "- today's model was not retrained and the collector will not try again today"])
         return
     print("%s retrain %s: %s" % (stamp, action, reason), flush=True)
+
+
+def fixture_refresh_due(now=None, last_run_day=None):
+    """Whether the 19:00 Cairo fixture refresh is due in its 15-minute window."""
+    instant = now or datetime.now(timezone.utc)
+    local = instant.astimezone(FIXTURE_REFRESH_TZ)
+    slot = local.replace(hour=FIXTURE_REFRESH_SLOT_LOCAL[0], minute=FIXTURE_REFRESH_SLOT_LOCAL[1],
+                         second=0, microsecond=0)
+    return (local.date() != last_run_day and slot <= local <
+            slot + timedelta(minutes=FIXTURE_REFRESH_WINDOW_MINUTES))
+
+
+def _fixture_log(message):
+    stamp = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
+    print("%s fixture refresh: %s" % (stamp, message), flush=True)
+
+
+def _fixture_sync_main():
+    """Sync a clean site checkout to main without discarding anything but our own stale record commit."""
+    status = _git("status", "--porcelain")
+    if not status or status.returncode != 0:
+        _fixture_log("could not read site checkout status")
+        return None
+    if status.stdout.strip():
+        _fixture_log("site checkout is dirty; skipped")
+        return None
+    branch = _git("branch", "--show-current")
+    if not branch or branch.returncode != 0 or branch.stdout.strip() != "main":
+        _fixture_log("site checkout is not on main; skipped")
+        return None
+    fetched = _git("fetch", "--quiet", "origin", "main")
+    if not fetched or fetched.returncode != 0:
+        _fixture_log("could not fetch site main")
+        return None
+    head = _git("rev-parse", "HEAD")
+    remote = _git("rev-parse", "origin/main")
+    if not head or head.returncode != 0 or not remote or remote.returncode != 0:
+        _fixture_log("could not resolve site main")
+        return None
+    local_sha, remote_sha = head.stdout.strip(), remote.stdout.strip()
+    if local_sha != remote_sha:
+        local_is_ancestor = _git("merge-base", "--is-ancestor", "HEAD", "origin/main")
+        if local_is_ancestor and local_is_ancestor.returncode == 0:
+            pulled = _git("pull", "--ff-only", "--quiet", "origin", "main")
+            if not pulled or pulled.returncode != 0:
+                _fixture_log("could not fast-forward site main")
+                return None
+        else:
+            base = _git("merge-base", "HEAD", "origin/main")
+            if not base or base.returncode != 0:
+                _fixture_log("site main diverged; skipped")
+                return None
+            base_sha = base.stdout.strip()
+            ahead = _git("rev-list", "--count", "%s..HEAD" % base_sha)
+            changed = _git("diff", "--name-only", base_sha, "HEAD")
+            if (not ahead or ahead.returncode != 0 or ahead.stdout.strip() != "1" or
+                    not changed or changed.returncode != 0 or
+                    changed.stdout.splitlines() != ["data/record.json"]):
+                _fixture_log("site checkout has unexpected local commits; skipped")
+                return None
+            reset = _git("reset", "--hard", "origin/main")
+            if not reset or reset.returncode != 0:
+                _fixture_log("could not replace an unpushed fixture refresh with latest site main")
+                return None
+            _fixture_log("discarded one unpushed record-only attempt and synced latest site main")
+    status = _git("status", "--porcelain")
+    if not status or status.returncode != 0 or status.stdout.strip():
+        _fixture_log("site checkout was not clean after sync; skipped")
+        return None
+    head = _git("rev-parse", "HEAD")
+    return head.stdout.strip() if head and head.returncode == 0 else None
+
+
+def _fixture_run_builder():
+    try:
+        result = subprocess.run([sys.executable, "scripts/record_fixtures.py", "--write"],
+                                cwd=os.getcwd(), capture_output=True, text=True, timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        _fixture_log("builder failed: %s" % type(exc).__name__)
+        return False
+    if result.returncode != 0:
+        _fixture_log("builder failed (exit %d)" % result.returncode)
+        return False
+    summary = next((line.strip() for line in (result.stdout or "").splitlines() if line.strip()), "")
+    if summary:
+        _fixture_log(summary[:220])
+    return True
+
+
+def _fixture_commit_record():
+    """Commit only the fixture builder's record.json change; return SHA, None for no diff, or False."""
+    status = _git("status", "--porcelain")
+    if not status or status.returncode != 0:
+        _fixture_log("could not inspect builder changes")
+        return False
+    paths = [line[3:].strip() for line in status.stdout.splitlines()]
+    if paths and paths != ["data/record.json"]:
+        _fixture_log("builder touched unexpected paths; skipped commit")
+        return False
+    diff = _git("diff", "--quiet", "--", "data/record.json")
+    if not diff:
+        _fixture_log("could not inspect record diff")
+        return False
+    if diff.returncode == 0:
+        return None
+    if diff.returncode != 1:
+        _fixture_log("record diff check failed")
+        return False
+    for key, value in (("user.name", "El Shabka"),
+                       ("user.email", "268108245+ahmedzalta451-AI@users.noreply.github.com")):
+        configured = _git("config", key, value)
+        if not configured or configured.returncode != 0:
+            _fixture_log("could not set local commit identity")
+            return False
+    added = _git("add", "--", "data/record.json")
+    staged = _git("diff", "--cached", "--name-only")
+    if (not added or added.returncode != 0 or not staged or staged.returncode != 0 or
+            staged.stdout.splitlines() != ["data/record.json"]):
+        _fixture_log("staging was not limited to data/record.json")
+        return False
+    committed = _git("commit", "--quiet", "-m", "Record upcoming fixtures and predictions")
+    if not committed or committed.returncode != 0:
+        _fixture_log("could not commit the fixture record")
+        return False
+    sha = _git("rev-parse", "HEAD")
+    if not sha or sha.returncode != 0:
+        _fixture_log("could not resolve fixture commit")
+        return False
+    return sha.stdout.strip()
+
+
+def _fixture_is_on_remote():
+    return _git("merge-base", "--is-ancestor", "HEAD", "origin/main")
+
+
+def _fixture_push_with_retry(base_sha, commit_sha):
+    pushed = _git("push", "origin", "HEAD:main")
+    if pushed and pushed.returncode == 0:
+        _fixture_log("pushed record-only commit %s" % commit_sha[:7])
+        return True
+    _fixture_log("push did not land; fetching latest main before one safe retry")
+    fetched = _git("fetch", "--quiet", "origin", "main")
+    if not fetched or fetched.returncode != 0:
+        _fixture_log("could not fetch after push failure")
+        return False
+    remote = _git("rev-parse", "origin/main")
+    if not remote or remote.returncode != 0:
+        _fixture_log("could not resolve main after push failure")
+        return False
+    remote_sha = remote.stdout.strip()
+    if remote_sha == commit_sha:
+        return True
+    already = _fixture_is_on_remote()
+    if already and already.returncode == 0:
+        return True
+    base_on_remote = _git("merge-base", "--is-ancestor", base_sha, "origin/main")
+    if not base_on_remote or base_on_remote.returncode != 0:
+        _fixture_log("main changed non-fast-forward; left it untouched")
+        return False
+    status = _git("status", "--porcelain")
+    ahead = _git("rev-list", "--count", "%s..HEAD" % base_sha)
+    changed = _git("diff", "--name-only", base_sha, "HEAD")
+    if (not status or status.returncode != 0 or status.stdout.strip() or
+            not ahead or ahead.returncode != 0 or ahead.stdout.strip() != "1" or
+            not changed or changed.returncode != 0 or
+            changed.stdout.splitlines() != ["data/record.json"]):
+        _fixture_log("local changes were not a single record-only commit; left them untouched")
+        return False
+    reset = _git("reset", "--hard", "origin/main")
+    if not reset or reset.returncode != 0:
+        _fixture_log("could not sync the retry to latest main")
+        return False
+    _fixture_log("rebuilding against latest record to preserve concurrent results")
+    if not _fixture_run_builder():
+        return False
+    retry_commit = _fixture_commit_record()
+    if retry_commit is False:
+        return False
+    if retry_commit is None:
+        _fixture_log("latest main already contains every eligible fixture")
+        return True
+    retry = _git("push", "origin", "HEAD:main")
+    if retry and retry.returncode == 0:
+        _fixture_log("retry pushed record-only commit %s" % retry_commit[:7])
+        return True
+    fetched = _git("fetch", "--quiet", "origin", "main")
+    already = _fixture_is_on_remote() if fetched and fetched.returncode == 0 else None
+    if already and already.returncode == 0:
+        return True
+    _fixture_log("push failed after the bounded data-safe retry")
+    return False
+
+
+def refresh_fixtures():
+    """Run the append-only fixture builder and publish only record.json on site main."""
+    base_sha = _fixture_sync_main()
+    if not base_sha:
+        return False
+    if not _fixture_run_builder():
+        return False
+    commit_sha = _fixture_commit_record()
+    if commit_sha is False:
+        return False
+    if commit_sha is None:
+        _fixture_log("no record change; nothing to push")
+        return True
+    return _fixture_push_with_retry(base_sha, commit_sha)
+
+
+def maybe_refresh_fixtures(now=None):
+    """Run the daily fixture catch-up at 19:00 Cairo, capped at two attempts."""
+    instant = now or datetime.now(timezone.utc)
+    local_day = instant.astimezone(FIXTURE_REFRESH_TZ).date()
+    if local_day != _fixture_refresh_attempt_day[0]:
+        _fixture_refresh_attempt_day[0] = local_day
+        _fixture_refresh_attempts[0] = 0
+    if not fixture_refresh_due(instant, _fixture_refresh_done_day[0]):
+        return None
+    if _fixture_refresh_attempts[0] >= FIXTURE_REFRESH_MAX_ATTEMPTS:
+        return None
+    _fixture_refresh_attempts[0] += 1
+    try:
+        ok = refresh_fixtures()
+    except Exception as exc:  # noqa: BLE001 - a fixture failure must not stop the collector
+        _fixture_log("check failed: %s" % type(exc).__name__)
+        ok = False
+    if ok or _fixture_refresh_attempts[0] >= FIXTURE_REFRESH_MAX_ATTEMPTS:
+        _fixture_refresh_done_day[0] = local_day
+    return ok
 
 
 def gh_file(path):
@@ -460,6 +699,11 @@ def main(argv=None):
             except Exception as shout_exc:  # noqa: BLE001 - الإنذار نفسه مايوقعش الكوليكتور
                 print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
                                                                  type(shout_exc).__name__), flush=True)
+        try:
+            maybe_refresh_fixtures()
+        except Exception as exc:  # noqa: BLE001 - a late fixture pass must not stop the collector
+            print("%s fixture refresh check failed: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                            type(exc).__name__), flush=True)
         if now - _tick_checked[0] >= TICK_CHECK_EVERY:
             _tick_checked[0] = now
             try:
