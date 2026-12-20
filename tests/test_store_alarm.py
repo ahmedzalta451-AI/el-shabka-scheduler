@@ -167,6 +167,18 @@ class StoreAlarmFreshness(unittest.TestCase):
         fresh = [s for s in self.shouts if s[0] == "freshness"][0]
         self.assertTrue(any("football-data.co.uk" in line for line in fresh[2]))
 
+    def test_the_public_line_names_the_frozen_source(self):
+        # the public issue used to say "newest finished match in our record" whatever had happened,
+        # so a stalled source read as if our build had fallen behind the record
+        frozen = NOW - timedelta(days=4)
+        store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                          read_local=self._record("2026-12-18"), notify=True,
+                          fetch=lambda now=None: frozen)
+        fresh = [s for s in self.shouts if s[0] == "freshness"][0]
+        public = " ".join(fresh[3] or [])
+        self.assertIn("football-data.co.uk", public)
+        self.assertNotIn("our record", public)
+
     def test_a_missing_source_date_leaves_the_comparison_unjudged(self):
         code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
                                  read_local=lambda path: None, notify=True,

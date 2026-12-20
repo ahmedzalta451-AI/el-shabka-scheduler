@@ -340,8 +340,11 @@ def _notify_freshness(fresh, previous=None):
             lines.append("")
             lines.append("Newest row in the table: %s. Newest finished match in our own record: %s."
                          % (fresh.get("table_newest"), fresh.get("record_newest")))
-            public = ["the feature table stopped growing: newest row %s, newest finished match in our record %s"
-                      % (fresh.get("table_newest"), fresh.get("record_newest"))]
+            # The public line says which of the two things actually happened. It used to name the
+            # table and our own record every time, so a stalled source was reported as if our build
+            # had fallen behind the record, and anyone reading the open issue looked in the wrong
+            # place. The reasons already carry the numbers.
+            public = ["the data stopped growing: " + "; ".join(fresh["reasons"])]
             return alerts.shout("freshness", STALE_DATA_TITLE, lines, public_lines=public)
         if (previous or {}).get("fresh_stale"):
             return alerts.clear_alarm("freshness", lambda title: title == STALE_DATA_TITLE)
