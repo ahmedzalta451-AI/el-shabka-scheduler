@@ -242,6 +242,8 @@ def close_leftover_selftests():
     try:
         for issue in api("/repos/%s/issues?state=open&per_page=100" % ALARM_REPO, token=_issue_token()):
             title = str(issue.get("title") or "")
+            if title.startswith(ALARM_TITLE_PREFIX + " "):
+                title = title[len(ALARM_TITLE_PREFIX) + 1:]
             if title.startswith("selftest: ") and "pull_request" not in issue:
                 api("/repos/%s/issues/%s" % (ALARM_REPO, issue["number"]), "PATCH",
                     {"state": "closed", "state_reason": "completed"}, token=_issue_token())
