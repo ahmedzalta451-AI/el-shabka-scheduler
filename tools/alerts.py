@@ -228,6 +228,32 @@ def close_test_issue(url):
         {"state": "closed", "state_reason": "completed"}, token=_issue_token())
 
 
+def close_leftover_selftests():
+    """Close a selftest issue that the selftest itself could not close.
+
+    The selftest opens a fabricated alarm and closes it straight away. When the credential that
+    opened it cannot close it (the commit token can open in this repo but not patch), the issue
+    stays open and looks like a real alarm. The run token can close it, so every heartbeat check
+    sweeps anything titled `selftest: ` first.
+    """
+    if _write_denied:
+        return []
+    closed = []
+    try:
+        for issue in api("/repos/%s/issues?state=open&per_page=100" % ALARM_REPO, token=_issue_token()):
+            title = str(issue.get("title") or "")
+            if title.startswith("selftest: ") and "pull_request" not in issue:
+                api("/repos/%s/issues/%s" % (ALARM_REPO, issue["number"]), "PATCH",
+                    {"state": "closed", "state_reason": "completed"}, token=_issue_token())
+                closed.append(issue["number"])
+    except Exception as exc:  # noqa: BLE001 - cleanup must never stop the collector
+        print("selftest cleanup could not run: %s: %s" % (type(exc).__name__, str(exc)[:120]), flush=True)
+        return closed
+    if closed:
+        print("closed leftover selftest issue(s): %s" % ", ".join("#%d" % n for n in closed), flush=True)
+    return closed
+
+
 def clear_alarm(kind, match, note=""):
     """Close the open alarm issue whose condition has gone away.
 
@@ -269,6 +295,7 @@ def clear_alarm(kind, match, note=""):
 # ------------------------------------------------------------------ checks
 
 def check_heartbeats(now=None):
+    close_leftover_selftests()
     stale = heartbeat_alarm(now=now)
     if not stale:
         clear_alarm("heartbeat", lambda t: t == "collector heartbeat stopped")
@@ -324,8 +351,12 @@ def _selftest():
              "", "selftest: this is a fabricated heartbeat, the issue closes right after."]
     action, url = shout("heartbeat", "selftest: collector heartbeat stopped", lines, force=True)
     if url:
-        close_test_issue(url)
-        print("  closed:", url)
+        try:
+            close_test_issue(url)
+            print("  closed:", url)
+        except Exception as exc:  # noqa: BLE001 - a token that cannot close must not stop the selftest
+            print("  could not close %s (%s); the heartbeat check sweeps selftest issues"
+                  % (url, type(exc).__name__))
 
     print("== unsettled: injected fixture 5h past kickoff")
     entries = [{"date": "2026-12-05", "competition": "test", "home": "Home FC", "away": "Away FC",
