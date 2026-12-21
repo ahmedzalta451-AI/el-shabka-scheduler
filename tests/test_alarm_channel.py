@@ -88,5 +88,43 @@ class Clearing(unittest.TestCase):
         self.assertTrue(any(alerts.LAB_REPO in p for p in seen))
 
 
+class SelftestSweep(unittest.TestCase):
+    """A selftest issue left open is closed by the collector; a real alarm never is."""
+
+    def _run(self, issues):
+        patched = []
+        old = alerts.api
+
+        def fake(path, method="GET", body=None, token=None):
+            if method == "GET":
+                return issues
+            patched.append((path, body))
+            return {}
+
+        alerts.api = fake
+        try:
+            closed = alerts.close_leftover_selftests()
+        finally:
+            alerts.api = old
+        return closed, patched
+
+    def test_a_fabricated_selftest_issue_is_closed(self):
+        closed, patched = self._run([{
+            "number": 4, "title": "[alarm] selftest: collector heartbeat stopped",
+            "body": "selftest: this is a fabricated heartbeat, the issue closes right after."}])
+        self.assertEqual(closed, [4])
+        self.assertEqual(patched[0][1]["state"], "closed")
+
+    def test_a_real_alarm_is_never_swept(self):
+        closed, patched = self._run([
+            {"number": 5, "title": "[alarm] collector heartbeat stopped",
+             "body": "- `results`: last heartbeat 2026-12-21T09:13:19Z, 90 minutes ago (limit 20)"},
+            {"number": 6, "title": "[alarm] selftest: looks like a test but is not one",
+             "body": "- a real failure that someone titled badly"},
+        ])
+        self.assertEqual(closed, [])
+        self.assertEqual(patched, [])
+
+
 if __name__ == "__main__":
     unittest.main()

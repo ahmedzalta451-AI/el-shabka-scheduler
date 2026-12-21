@@ -242,9 +242,14 @@ def close_leftover_selftests():
     try:
         for issue in api("/repos/%s/issues?state=open&per_page=100" % ALARM_REPO, token=_issue_token()):
             title = str(issue.get("title") or "")
+            body = str(issue.get("body") or "")
             if title.startswith(ALARM_TITLE_PREFIX + " "):
                 title = title[len(ALARM_TITLE_PREFIX) + 1:]
-            if title.startswith("selftest: ") and "pull_request" not in issue:
+            # Two keys, not one: the title prefix and the body marker the selftest writes. A real
+            # alarm never carries "selftest:" in its body, so an issue someone happens to title
+            # this way by hand is left open rather than closed by a sweep.
+            if (title.startswith("selftest: ") and "selftest:" in body
+                    and "pull_request" not in issue):
                 api("/repos/%s/issues/%s" % (ALARM_REPO, issue["number"]), "PATCH",
                     {"state": "closed", "state_reason": "completed"}, token=_issue_token())
                 closed.append(issue["number"])
