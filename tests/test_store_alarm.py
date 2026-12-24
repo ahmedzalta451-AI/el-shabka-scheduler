@@ -159,25 +159,63 @@ class StoreAlarmFreshness(unittest.TestCase):
         self.assertEqual([s for s in self.shouts if s[0] == "freshness"], [])
 
     def test_a_frozen_source_is_named_as_the_cause(self):
-        frozen = NOW - timedelta(days=4)
+        # a matchday finished on the 10th, the source has not been rewritten since the 8th, and the
+        # leagues play again on the 16th: a rewrite was owed and never came
+        frozen = NOW - timedelta(days=6)
         code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
-                                 read_local=self._record("2026-12-18"), notify=True,
+                                 read_local=self._record("2026-12-10", pending="2026-12-16"), notify=True,
                                  fetch=lambda now=None: frozen)
         self.assertEqual(code, 1)
         fresh = [s for s in self.shouts if s[0] == "freshness"][0]
         self.assertTrue(any("football-data.co.uk" in line for line in fresh[2]))
+        self.assertTrue(any("last finished match 2026-12-10" in line for line in fresh[2]),
+                        "the alarm has to carry the calendar that made it fire")
 
     def test_the_public_line_names_the_frozen_source(self):
         # the public issue used to say "newest finished match in our record" whatever had happened,
         # so a stalled source read as if our build had fallen behind the record
-        frozen = NOW - timedelta(days=4)
+        frozen = NOW - timedelta(days=6)
         store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
-                          read_local=self._record("2026-12-18"), notify=True,
+                          read_local=self._record("2026-12-10", pending="2026-12-16"), notify=True,
                           fetch=lambda now=None: frozen)
         fresh = [s for s in self.shouts if s[0] == "freshness"][0]
         public = " ".join(fresh[3] or [])
         self.assertIn("football-data.co.uk", public)
         self.assertNotIn("our record", public)
+
+    def test_a_break_with_no_matches_suppresses_the_source_alarm(self):
+        # the 22-25 December case: no match in the five leagues, so no rewrite is owed and a quiet
+        # source is not a stopped one. A fixed age limit fired straight through this.
+        frozen = NOW - timedelta(days=6)
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                                 read_local=self._record("2026-12-10"), notify=True,
+                                 fetch=lambda now=None: frozen)
+        self.assertEqual(code, 0)
+        self.assertEqual([s for s in self.shouts if s[0] == "freshness"], [])
+
+    def test_a_source_that_covered_the_match_day_is_quiet(self):
+        # rewritten the evening of the matchday: the results are in, nothing is owed
+        from datetime import datetime as _dt
+        covered = _dt(2026, 12, 10, 23, 0, tzinfo=timezone.utc)
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-10"), write=self._write,
+                                 read_local=self._record("2026-12-10", pending="2026-12-16"), notify=True,
+                                 fetch=lambda now=None: covered, fetch_newest=self._source("2026-12-10"))
+        self.assertEqual(code, 0)
+        self.assertEqual([s for s in self.shouts if s[0] == "freshness"], [])
+
+    def test_a_pass_without_reasking_the_source_does_not_crash(self):
+        # the state file holds source_newest_day as a date string, and a pass inside the 6h recheck
+        # window skips the network: that mix of a parsed datetime and the table's datetime raised
+        # TypeError and silenced the freshness check for hours on 24 December.
+        previous = {"freshness": {"source_newest_day": "2026-12-10",
+                                  "source_newest_checked_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                  "source_last_moved": "2026-12-10T23:00:00Z",
+                                  "source_checked_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")}}
+        fresh = store_alarm.freshness(NOW, read=self._read("2026-12-10"),
+                                      read_local=self._record("2026-12-10", pending="2026-12-16"),
+                                      previous=previous)
+        self.assertEqual(fresh["gap_h"], 0.0)
+        self.assertFalse(fresh["stale"])
 
     def test_a_missing_source_date_leaves_the_comparison_unjudged(self):
         code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,

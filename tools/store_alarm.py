@@ -67,7 +67,6 @@ REFRESH_MINUTES = 60
 # stamp explains a stall. A gap over the limit is an alarm even when every store stamp is fresh.
 FRESH_TABLE_META = "data_private/heartbeat/feature_table.meta.json"
 FRESH_RECORD = os.path.join(os.environ.get("SHABKA_SITE_DIR") or ".", "data", "record.json")
-FRESH_LIMIT_H = 48
 # The table is rebuilt every six hours and the source writes its results the same evening, so a
 # table that is a whole day behind what the source already published has missed a rebuild: that
 # is the silent failure this half of the alarm exists for. Same-day is never a gap (both are dates).
@@ -76,6 +75,17 @@ SOURCE_URL = "https://www.football-data.co.uk/mmz4281/2627/%s.csv"
 SOURCE_LEAGUES = ("E0", "SP1", "I1", "D1", "F1")
 # the source's Last-Modified is a network read: keep it, do not ask on every half-hour pass
 SOURCE_RECHECK_H = 6
+# The five leagues the source publishes, by the label our own record gives them. The source files
+# are per-league CSVs, so the calendar that decides whether a rewrite is owed comes from the same
+# five competitions.
+FIVE_LEAGUES = ("الدوري الإنجليزي", "الدوري الإسباني", "الدوري الإيطالي", "الدوري الألماني",
+                "الدوري الفرنسي")
+# A rewrite is owed once a matchday has finished: the source writes results the same evening, so
+# 24h after the last finished match the files should carry it. During a break no rewrite is owed,
+# and an alarm that keeps firing through a break teaches people to ignore it: if the five leagues
+# have no match in the next fortnight the source's age is not judged at all.
+OWED_AFTER_H = 24
+QUIET_IF_NO_MATCH_DAYS = 14
 # its own title, so this alarm neither merges with a stopped store nor hides behind one
 STALE_DATA_TITLE = "a store's data went stale"
 
@@ -87,12 +97,21 @@ def iso(dt):
 
 
 def parse(value):
+    """A UTC instant from a full stamp, or the UTC midnight of a date-only value.
+
+    A naive value is UTC, not local time: astimezone() on a naive datetime assumes the machine's
+    timezone, so a date-only "2026-12-10" read on a Cairo machine came back as 2026-12-09T22:00Z
+    and every day-level comparison was off by one. The collector runs in UTC, which hid it.
+    """
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def judge(now, read=None, simulate=None):
@@ -224,6 +243,36 @@ def source_newest_day(now=None, opener=None):
     return best
 
 
+def _five_league_calendar(raw, now):
+    """(آخر يوم ماتش خلص، أقرب يوم ماتش جاي) في الدوريات الخمسة، من سجلنا العام.
+
+    التاريخ بس: السجل بيحمل competition بالعربي، والفلتر على الدوريات الخمسة اللي المصدر بينشرها.
+    لو السجل مفيهوش أي صف بيهم (سجل قديم أو تسمية اتغيرت) بنحكم على كل الصفوف بدل ما نسكت.
+    """
+    try:
+        entries = json.loads(raw or "{}").get("entries") or []
+    except ValueError:
+        return None, None
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    picked = [e for e in entries
+              if any(str(e.get("competition") or "").startswith(name) for name in FIVE_LEAGUES)]
+    if not picked:
+        picked = entries
+    last_finished = None
+    next_match = None
+    for entry in picked:
+        when = day(entry.get("date"))
+        if not when:
+            continue
+        if (entry.get("result") or {}).get("res"):
+            if last_finished is None or when > last_finished:
+                last_finished = when
+        elif when >= today:
+            if next_match is None or when < next_match:
+                next_match = when
+    return last_finished, next_match
+
+
 def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, fetch_newest=None):
     """Is the table still taking new data, and if not, has its source stopped publishing?
 
@@ -247,9 +296,14 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, f
             got = got.date()
         if got:
             published, published_checked = got, now
+    # published is a date when it was just fetched and a datetime when it came back from the state
+    # file, and table_day is always a datetime: mixing them raised TypeError on every pass that did
+    # not re-ask the source (the 6h recheck window), which is how the freshness check went silent on
+    # 24 December after its 15:30 pass. Compare days, both as dates.
+    published_day = published.date() if isinstance(published, datetime) else published
     gap_h = None
-    if table_day and published:
-        gap_h = round((published - table_day.date()).total_seconds() / 3600, 1)
+    if table_day and published_day:
+        gap_h = round((published_day - table_day.date()).total_seconds() / 3600, 1)
 
     prior = (previous or {}).get("freshness") or {}
     moved = parse(prior.get("source_last_moved"))
@@ -260,13 +314,30 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, f
             moved, checked = fetched, now
     source_age_h = round((now - moved).total_seconds() / 3600, 1) if moved else None
 
+    # Is a rewrite even owed? A fixed age limit fired straight through the 22-25 December break,
+    # when the five leagues had no match at all: a number cannot tell a quiet week from a dead
+    # source. The calendar can. A rewrite is owed once a matchday has finished, and none is owed
+    # while the leagues are dark, so the source's age is only judged against that.
+    last_finished, next_match = _five_league_calendar(read_local(FRESH_RECORD), now)
+    quiet = next_match is None or (next_match - now) > timedelta(days=QUIET_IF_NO_MATCH_DAYS)
+    owed = bool(last_finished) and now > last_finished + timedelta(hours=OWED_AFTER_H)
+    covered = bool(moved and last_finished and moved.date() >= last_finished.date())
+    calendar_note = None
+    if last_finished:
+        calendar_note = "last finished match %s" % last_finished.date()
+        calendar_note += (", next match %s" % next_match.date()) if next_match else ", no match scheduled"
+    else:
+        calendar_note = "no finished match in our record"
+
     reasons = []
     if gap_h is not None and gap_h >= FRESH_GAP_H:
         reasons.append("the table is %.1fh behind what the source has published (newest row %s, source newest %s)"
                        % (gap_h, table_day.date(), published))
-    if source_age_h is not None and source_age_h > FRESH_LIMIT_H:
-        reasons.append("football-data.co.uk has not rewritten its five league files for %.1fh (last %s)"
-                       % (source_age_h, moved.strftime("%Y-%m-%dT%H:%M:%SZ")))
+    if owed and not covered and moved and not quiet:
+        reasons.append("football-data.co.uk has not rewritten its five league files since %s, "
+                       "and a matchday finished on %s (a rewrite is owed %dh after it; %s)"
+                       % (moved.strftime("%Y-%m-%dT%H:%M:%SZ"), last_finished.date(),
+                          OWED_AFTER_H, calendar_note))
     return {
         "table_newest": table_day.strftime("%Y-%m-%d") if table_day else None,
         "rows": rows,
@@ -277,6 +348,11 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, f
         "source_last_moved": moved.strftime("%Y-%m-%dT%H:%M:%SZ") if moved else None,
         "source_checked_at": checked.strftime("%Y-%m-%dT%H:%M:%SZ") if checked else None,
         "source_age_h": source_age_h,
+        "last_finished_match": last_finished.strftime("%Y-%m-%d") if last_finished else None,
+        "next_match": next_match.strftime("%Y-%m-%d") if next_match else None,
+        "rewrite_owed": owed,
+        "quiet_no_matches": quiet,
+        "calendar_note": calendar_note,
         "stale": bool(reasons),
         "reasons": reasons,
     }
@@ -379,11 +455,14 @@ def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=
     if fresh.get("stale"):
         print("%s freshness ALARM: %s" % (lab_run.stamp(now), "; ".join(fresh["reasons"])), flush=True)
     elif fresh.get("table_newest") or fresh.get("source_last_moved"):
-        print("%s freshness: table %s, source newest %s, gap %s, source last moved %s"
+        print("%s freshness: table %s, source newest %s, gap %s, source last moved %s (%s%s)"
               % (lab_run.stamp(now), fresh.get("table_newest") or "?",
                  fresh.get("source_newest_day") or "?",
                  "%.1fh" % fresh["gap_h"] if fresh.get("gap_h") is not None else "?",
-                 fresh.get("source_last_moved") or "not asked"), flush=True)
+                 fresh.get("source_last_moved") or "not asked",
+                 fresh.get("calendar_note") or "calendar unknown",
+                 "; no match in the next %d days, so the source's age is not judged"
+                 % QUIET_IF_NO_MATCH_DAYS if fresh.get("quiet_no_matches") else ""), flush=True)
 
     if not dry_run:
         if _should_write(previous, [r["store"] for r in stale], now, fresh):
