@@ -17,6 +17,10 @@ GitHub shows no retrain run for today, and dispatches fotmob-backfill when one o
 slots has no run of its own. A once-a-day cron can be dropped under load with no
 retry, and this loop already runs every 5 minutes, so the retrain is driven from here.
 
+The King's Cup page reads a snapshot of ESPN's season. Nothing refreshed it, so it sat on eleven
+matches from 18 December with no upcoming fixtures at all. This loop now calls /api/cron/copa
+hourly and shouts if that call stops returning 200.
+
 Three things used to fail silently and are now alarms (see alerts.py): a collector heartbeat
 that stops, a retrain that fails (it used to count as "handled today" and cost a whole day),
 and a fixture that kicked off hours ago with no result.
@@ -210,6 +214,11 @@ def gh(path, method="GET", body=None):
     return json.loads(raw) if raw.strip() else {}
 
 
+# كأس الملك: الصفحة كانت بتقرا لقطة اتكتبت مرة واحدة في ١٨ ديسمبر ومحدش جدّدها، فقعدت ١٠ أيام
+# واقفة على ١١ ماتش ومحدش لاحظ. بقى ليها نداء كل ساعة، والفشل بيفتح إنذار مش بيسكت في اللوج.
+COPA_CHECK_EVERY = 3600
+_copa_checked = [0.0]
+
 LAB_FT_SLOTS_UTC = (4, 10, 16, 22)   # ٦ ساعات بين كل بناء للتيتشر تيبل
 _lab_ft_called = [0.0]
 
@@ -230,6 +239,27 @@ def maybe_lab_feature_table():
         return
     _lab_ft_called[0] = now
     call("lab-feature-table")
+
+
+def maybe_copa():
+    """نداء كأس الملك كل ساعة: نتايج وماتشات مجدولة، والكتابة في ريبو الموقع."""
+    now = time.time()
+    if now - _copa_checked[0] < COPA_CHECK_EVERY:
+        return
+    _copa_checked[0] = now
+    code = call("copa")
+    if code == 200:
+        return
+    msg = "%s copa call returned http=%s" % (time.strftime("%H:%M:%SZ", time.gmtime()), code)
+    print(msg, flush=True)
+    try:
+        alerts.shout("copa", "the King's Cup feed is failing", [
+            "- " + msg,
+            "- يعني ماتشات الكأس الجاية مش بتنزل، والصفحة هترجع تقف زي ما حصل من ١٨ ديسمبر",
+            "- الرد الكامل في لوج التشغيل، وآخر خطأ متسجل في data/copa/meta.json"])
+    except Exception as exc:  # noqa: BLE001 - الإنذار نفسه مايوقعش الكوليكتور
+        print("%s could not open the alarm issue: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                         type(exc).__name__), flush=True)
 
 
 def maybe_retrain():
@@ -749,6 +779,11 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001
             print("%s transfer check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
                                                         type(exc).__name__, str(exc)[:120]), flush=True)
+        try:
+            maybe_copa()
+        except Exception as exc:  # noqa: BLE001 - a failed cup refresh must not stop the collector
+            print("%s copa check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                    type(exc).__name__, str(exc)[:120]), flush=True)
         try:
             maybe_retrain()
         except Exception as exc:  # noqa: BLE001
