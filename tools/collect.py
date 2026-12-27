@@ -51,6 +51,12 @@ RETRAIN_SLOT_UTC = (1, 30)  # daily retrain slot, UTC
 RETRAIN_CHECK_EVERY = 600  # seconds between checks inside one process
 _retrain_checked = [0.0]
 
+# صفحة الانتقالات: إعادة بناء يومية من مدخلات Transfermarkt المحفوظة + ماتشاتنا. الساعة ٠٢:١٠Z
+# بعد الريترين (٠١:٣٠Z) اللي بيكتب season_matches.json اللي البناء بيقرا منه.
+TRANSFER_WORKFLOW = "transfer.yml"
+TRANSFER_SLOT_UTC = (2, 10)
+_transfer_checked = [0.0]
+
 # The user's slot is 19:00 Cairo. This is 17:00Z in winter and stays local across DST.
 FIXTURE_REFRESH_TZ = ZoneInfo("Africa/Cairo")
 FIXTURE_REFRESH_SLOT_LOCAL = (19, 0)
@@ -204,6 +210,28 @@ def gh(path, method="GET", body=None):
     return json.loads(raw) if raw.strip() else {}
 
 
+LAB_FT_SLOTS_UTC = (4, 10, 16, 22)   # ٦ ساعات بين كل بناء للتيتشر تيبل
+_lab_ft_called = [0.0]
+
+
+def maybe_lab_feature_table():
+    """جدول الفيتشرز كل ٦ ساعات من هنا، مش من وركفلو اللاب.
+
+    وركفلو اللاب في ريبو خاص، وActions فيه واقفة من ١٠ ديسمبر: كل تشغيل بيفشل بـ٠ خطوة وبدون لوج،
+    فمفيش بناء بيوصل. البورت في الموقع هو اللي بيبني دلوقتي، واللوب ده شغال كل ٥ دقايق، فبننده على
+    /api/cron/lab-feature-table في ميعاد ٠٤/١٠/١٦/٢٢Z. البناء بيمسك الجدول لو مفيش جديد، فنداء زيادة
+    مش مشكلة، وحد أدنى ٥ ساعات بين النداءين يمنع التكرار.
+    """
+    now = time.time()
+    if now - _lab_ft_called[0] < 5 * 3600:
+        return
+    g = time.gmtime()
+    if g.tm_hour not in LAB_FT_SLOTS_UTC or g.tm_min >= 15:
+        return
+    _lab_ft_called[0] = now
+    call("lab-feature-table")
+
+
 def maybe_retrain():
     """Dispatch the daily retrain when its slot is due and today has no retrain run yet.
 
@@ -243,6 +271,34 @@ def maybe_retrain():
             "- today's model was not retrained and the collector will not try again today"])
         return
     print("%s retrain %s: %s" % (stamp, action, reason), flush=True)
+
+
+def maybe_transfer():
+    """Dispatch the daily transfer rebuild once its 02:10Z slot is due and today has no run.
+
+    نفس منطق الريترين: القرار من قائمة تشغيلات GitHub نفسها، فاللوب بيعيد المحاولة لو الجدولة
+    ضاعت، ومش بيبعت أكتر من كذا محاولة في اليوم. البناء بيقرا data/players/tm_snapshot.json
+    (لقطة مدخلات Transfermarkt) بدل الداتابيز، فمش محتاج أي جهاز فيه ~/pd/tm.duckdb.
+    """
+    now = time.time()
+    if now - _transfer_checked[0] < RETRAIN_CHECK_EVERY:
+        return
+    _transfer_checked[0] = now
+    utc = datetime.now(timezone.utc)
+    slot = utc.replace(hour=TRANSFER_SLOT_UTC[0], minute=TRANSFER_SLOT_UTC[1], second=0, microsecond=0)
+    if utc < slot:
+        return
+    runs = gh("/repos/%s/actions/workflows/%s/runs?per_page=20" % (SCHED_REPO, TRANSFER_WORKFLOW))
+    action, reason = alerts.retrain_decision(
+        runs.get("workflow_runs") or [], now=utc,
+        slot_hour=TRANSFER_SLOT_UTC[0], slot_minute=TRANSFER_SLOT_UTC[1])
+    stamp = time.strftime("%H:%M:%SZ", time.gmtime())
+    if action == "dispatch":
+        gh("/repos/%s/actions/workflows/%s/dispatches" % (SCHED_REPO, TRANSFER_WORKFLOW), "POST", {"ref": "main"})
+        print("%s dispatched transfer rebuild for today's %02d:%02dZ slot (%s)"
+              % (stamp, TRANSFER_SLOT_UTC[0], TRANSFER_SLOT_UTC[1], reason), flush=True)
+        return
+    print("%s transfer %s: %s" % (stamp, action, reason), flush=True)
 
 
 def fixture_refresh_due(now=None, last_run_day=None):
@@ -681,8 +737,18 @@ def main(argv=None):
                                                            type(exc).__name__, str(exc)[:120]), flush=True)
         if time.gmtime().tm_min % 15 < 5:
             call("lab")
+        try:
+            maybe_lab_feature_table()
+        except Exception as exc:  # noqa: BLE001
+            print("%s lab feature table call failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                                type(exc).__name__, str(exc)[:120]), flush=True)
         if time.gmtime().tm_min % 30 < 5:
             run_alarms(stores=True)
+        try:
+            maybe_transfer()
+        except Exception as exc:  # noqa: BLE001
+            print("%s transfer check failed: %s: %s" % (time.strftime("%H:%M:%SZ", time.gmtime()),
+                                                        type(exc).__name__, str(exc)[:120]), flush=True)
         try:
             maybe_retrain()
         except Exception as exc:  # noqa: BLE001
