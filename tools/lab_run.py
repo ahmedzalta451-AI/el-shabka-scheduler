@@ -113,15 +113,21 @@ DUE = [
         "add": ["data_private/feature_table.csv", "data_private/team_summary.json",
                 "data_private/feature_table", "data_private/heartbeat"],
     },
-    {
-        "name": "365scores",
-        "steps": [["scripts/collect_365.py", "--comp", "552", "--max", "40"]],
-        "last": ["data_private/365scores/_runs.jsonl", "run_at"],
-        "cadence_min": 1440,
-        "log_run": "365scores",
-        "timeout": 1500,
-        "add": ["data_private/365scores", "data_private/heartbeat"],
-    },
+    # 365scores (الدوري المصري، comp 552) — **موقوف بأمر أحمد، ٢٨ ديسمبر ٧:٢١م**:
+    # «متسحبش من FotMob/365Scores أي حاجة جديدة من دلوقتي، وخصوصًا اللايف».
+    # آخر سحب اتنفذ ٢٨ ديسمبر ١٣:٢٨Z، والجوب كان هيشتغل تاني ٢٩ ديسمبر ١٣:٢٨Z.
+    # الإيقاف تنفيذ للتعليم، مش اجتهاد. لإرجاعه: فك التعليق عن البلوك ده، أو خلي أحمد
+    # يرفع الإيقاف عن المخزن المصري تحديدًا. أثر جانبي متوقع: إنذار store لـ365scores
+    # بعد ٣٦ ساعة (مسجّل في ops/alerts.md)، لأن المخزن مش هيتكتب.
+    # {
+    #     "name": "365scores",
+    #     "steps": [["scripts/collect_365.py", "--comp", "552", "--max", "40"]],
+    #     "last": ["data_private/365scores/_runs.jsonl", "run_at"],
+    #     "cadence_min": 1440,
+    #     "log_run": "365scores",
+    #     "timeout": 1500,
+    #     "add": ["data_private/365scores", "data_private/heartbeat"],
+    # },
     {
         # The private repo's daily backfill stopped with its minutes. Free plan: a 100-call ceiling and
         # --cap 90, so it runs once a day and its own counter stops a second pass in the same day.
