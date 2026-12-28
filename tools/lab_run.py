@@ -159,6 +159,26 @@ DUE = [
         "mirror": ["data/copa/matches.csv"],
     },
     {
+        # الدوري المصري من الكوليكتور العام — **مسودة على برانش، مش مفعّلة**.
+        # السبب: وركفلو اللاب الخاص مات (دقايقه خلصت)، فالمخزن المصري وملف الموقع واقفين
+        # عند ٢٨ ديسمبر ٠٦:٣٥Z. الخطوات: (١) تنزيل ملف الموقع المنشور عشان التوقعات تتحفظ،
+        # (٢) سحب المخزن المصري، (٣) توليد ملف الموقع من المخزن (دمج، مش سحب)،
+        # (٤) دفعه لريبو الموقع بنفس آلية mirror اللي copa بيستخدمها.
+        # التفعيل = دمج البرانش. مستني قرار المصدر من أحمد قبل كده.
+        "name": "egypt",
+        "steps": [
+            ["-c", "import base64,json,os,pathlib,urllib.request as u; t=os.environ['GH_COMMIT_TOKEN']; q=u.Request('https://api.github.com/repos/ahmedzalta451-AI/el-shabka-predictions/contents/data/egypt_2026_27.json?ref=main', headers={'Authorization':'token '+t,'Accept':'application/vnd.github+json'}); d=json.loads(u.urlopen(q,timeout=60).read().decode()); pathlib.Path('data').mkdir(exist_ok=True); pathlib.Path('data/egypt_2026_27.json').write_bytes(base64.b64decode(d['content']))"],
+            ["scripts/collect_egypt.py", "--max", "25"],
+            ["data_private/egyptian_league/build_public.py", "--store", "data_private/egyptian_league/matches.jsonl", "--state", "data_private/egyptian_league/_state.json", "--published", "data/egypt_2026_27.json", "--out", "data/egypt_2026_27.json"],
+        ],
+        "last": ["data_private/egyptian_league/_state.json", "last_run_utc"],
+        "cadence_min": 60,
+        "log_run": "egypt",
+        "timeout": 900,
+        "add": ["data_private/egyptian_league"],
+        "mirror": ["data/egypt_2026_27.json"],
+    },
+    {
         # Not a collector: it points the store-backup ref at the current main, which is the second
         # copy we can recover from if a bad commit or a force-push rewrites the store.
         "name": "store_backup",
