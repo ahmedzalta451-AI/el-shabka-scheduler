@@ -25,7 +25,7 @@ Three things used to fail silently and are now alarms (see alerts.py): a collect
 that stops, a retrain that fails (it used to count as "handled today" and cost a whole day),
 and a fixture that kicked off hours ago with no result.
 """
-import base64, hashlib, io, os, subprocess, sys, time, json, secrets, contextlib, urllib.error, urllib.request
+import base64, hashlib, io, os, subprocess, sys, threading, time, json, secrets, contextlib, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -725,6 +725,31 @@ def run_alarms(heartbeat=True, results=True, stores=False):
 
 
 
+BUDGET_GRACE = 600  # سماح بعد ميزانية اللوب، قبل الخروج الصلب
+
+
+def start_budget_watchdog(budget, grace=BUDGET_GRACE):
+    """يخرج بالعملية لما الميزانية تخلص، حتى لو فيه نداء شبكة متعلّق أو thread مش بيخلص.
+
+    اللوب لوحده مش كفاية: أي نداء بيتعلّق بيستهلك الوقت بره الحساب، والجوب كان بيقعد
+    ٥ ساعات على ميزانية ٢.٥ ساعة. الحارس ده بيمسك الحالة دي ويقفل الران في وقته.
+    """
+    deadline = time.monotonic() + budget + grace
+
+    def _run():
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                print("%s budget %ds + %ds grace elapsed, exiting hard"
+                      % (time.strftime("%H:%M:%SZ", time.gmtime()), budget, grace), flush=True)
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(0)
+            time.sleep(min(30, max(1, left)))
+
+    threading.Thread(target=_run, name="budget-watchdog", daemon=True).start()
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = argv[0] if argv else "once"
@@ -748,10 +773,14 @@ def main(argv=None):
         b = call("lab")
         run_alarms(heartbeat=False, results=True, stores=True)
         return 0 if a == 200 and b == 200 else 1
-    end = time.time() + int(argv[1])
+    budget = int(argv[1])
+    end = time.time() + budget
+    start_budget_watchdog(budget)
     reload_site(end - time.time(), quiet=True)
     while True:
         now = time.time()
+        if now >= end:
+            break
         nxt = (int(now) // 300 + 1) * 300
         if nxt >= end:
             break
