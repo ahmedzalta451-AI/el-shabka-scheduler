@@ -139,6 +139,7 @@ DUE = [
                    "--max-fixtures", "0", "--cap", "90",
                    "--min-interval", "6.5", "--quiet"]],
         "needs_env": "API_FOOTBALL_KEY",
+        "heartbeat": True,
         "last": ["data_private/apifootball/state/calls.jsonl", "ts"],
         "cadence_min": 1440,
         "timeout": 1800,
@@ -500,6 +501,19 @@ def run_one(job, now=None):
                           % (stamp(now), job["name"], path, mirrored), flush=True)
         after = read_value(job.get("rows"))
         took = time.time() - started
+        if code == 0 and job.get("heartbeat"):
+            # A job without a heartbeat is a job nobody can see: /api/health reads these files.
+            first = next((ln.strip() for ln in output.splitlines() if ln.strip()), "")
+            try:
+                put_file("data_private/heartbeat/%s.json" % job["name"],
+                         json.dumps({"last_run_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                     "summary": {"rows": [first] if first else [], "exit": code},
+                                     "runner": sha or ""}, ensure_ascii=False, indent=1) + "\n",
+                         "heartbeat %s %s" % (job["name"],
+                                              datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")))
+            except Exception as exc:  # noqa: BLE001 - the heartbeat must not fail the job
+                print("%s lab %s could not write its heartbeat: %s"
+                      % (stamp(now), job["name"], type(exc).__name__), flush=True)
         if code == 0:
             rows = " rows %s->%s" % (before, after) if job.get("rows") else ""
             print("%s lab %s exit=0 %.0fs%s commit=%s"
@@ -544,10 +558,19 @@ def _pass(now=None):
         # pass and fill the failure log: say once per pass that it is skipped, and collect nothing.
         missing = job.get("needs_env")
         if missing and not os.environ.get(missing):
+            # A missing credential is a failure, not a quiet skip: the job stops collecting and
+            # nothing else says so. Record it where every other failure lands, and shout once per
+            # process so the alarm issue does not fill up with the same line every pass.
+            why = "%s is not set in this workflow, so %s collected nothing" % (missing, job["name"])
+            print("%s lab %s FAILED: %s" % (stamp(now), job["name"], why), flush=True)
+            record_failure(job, 1, [why])
             if job["name"] not in _skip_reported:
                 _skip_reported.add(job["name"])
-                print("%s lab %s: skipped, %s is not set in this workflow"
-                      % (stamp(now), job["name"], missing), flush=True)
+                _shout(job, "the %s collector cannot run: %s is missing" % (job["name"], missing), [
+                    "- %s is not set in this environment" % missing,
+                    "- nothing was collected this cycle",
+                    "- fix the credential: the job stays silent until it is set",
+                ])
             continue
         run, reason = due_decision(read_value(job.get("last")), now, job["cadence_min"])
         if run:
