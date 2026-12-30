@@ -59,7 +59,12 @@ DUE = [
         # الملخص بيتعاد بناؤه هنا، مع كل كابتشر، وميتاداته معاه: قبل كده كان بيتجدد من باص
         # lab_cron اللي بيتنادى على شرط سلوت مش مضمون، فكان بيفضل ورا الستور يوم كامل.
         "steps": [["scripts/collect_fotmob.py", "--max", "60"], ["scripts/team_summary.py"]],
-        "env": {"FOTMOB_PRE_H": "24"},
+        # TEAM_SUMMARY_* مكتوبين صريح هنا: lab_cron بيحطّهم في os.environ لبناء الملخص بتاعه
+        # في ستور مؤقت ومبيرجّعهمش، فالعملية اللي بتشغّل الجوب ده بتورّثهم — ومن غير السطرين
+        # دول team_summary.py بيكتب في مجلد مؤقت بره الكلون، فمفيش فرق يتكومّت والجوب يبان
+        # «نجح» وهو ما عملش حاجة (حصل ٣٠ ديسمبر الساعة ١٩:٠٥Z).
+        "env": {"FOTMOB_PRE_H": "24", "TEAM_SUMMARY_IN": "data_private/fotmob",
+                "TEAM_SUMMARY_OUT": "data_private/team_summary.json"},
         "last": ["data_private/fotmob/_runs.jsonl", "run_at"],
         "cadence_min": 240,
         "log_run": "fotmob",
