@@ -56,13 +56,16 @@ DUE = [
         # Absences are cleared by FotMob once a match ends, so a missed pre-match window is lost
         # for good: this is the collector whose gaps cannot be rebuilt, hence second in the list.
         "name": "fotmob",
-        "steps": [["scripts/collect_fotmob.py", "--max", "60"]],
+        # الملخص بيتعاد بناؤه هنا، مع كل كابتشر، وميتاداته معاه: قبل كده كان بيتجدد من باص
+        # lab_cron اللي بيتنادى على شرط سلوت مش مضمون، فكان بيفضل ورا الستور يوم كامل.
+        "steps": [["scripts/collect_fotmob.py", "--max", "60"], ["scripts/team_summary.py"]],
         "env": {"FOTMOB_PRE_H": "24"},
         "last": ["data_private/fotmob/_runs.jsonl", "run_at"],
         "cadence_min": 240,
         "log_run": "fotmob",
         "timeout": 1500,
-        "add": ["data_private/fotmob", "data_private/heartbeat"],
+        "add": ["data_private/fotmob", "data_private/heartbeat", "data_private/team_summary.json"],
+        "meta": ["data_private/team_summary.json"],
     },
     {
         # The private repo's own sportmonks workflow died with the minutes. Sidelined snapshots
