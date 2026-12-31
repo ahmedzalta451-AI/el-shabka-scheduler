@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts  # noqa: E402 - lives next to this script
@@ -65,6 +66,10 @@ DUE = [
         # «نجح» وهو ما عملش حاجة (حصل ٣٠ ديسمبر الساعة ١٩:٠٥Z).
         "env": {"FOTMOB_PRE_H": "24", "TEAM_SUMMARY_IN": "data_private/fotmob",
                 "TEAM_SUMMARY_OUT": "data_private/team_summary.json"},
+        # الملخص بيتبني هنا كل ٤ ساعات، فمين ما يبنيه هو اللي لازم يكتب هارتبيته: الماركر
+        # كان بيتكتب من بورت Vercel مرة في اليوم بس، فبعد أول بناء من هنا بقى أقدم من الملف.
+        "heartbeat": ["lab_summary"],
+        "heartbeat_at": ["data_private/team_summary.json", "generated_at"],
         "last": ["data_private/fotmob/_runs.jsonl", "run_at"],
         "cadence_min": 240,
         "log_run": "fotmob",
@@ -465,6 +470,53 @@ def write_meta(job):
         pass
 
 
+def heartbeat_names(job):
+    """The heartbeat files this job owns, as a list. True means one named after the job."""
+    names = job.get("heartbeat")
+    if not names:
+        return []
+    if names is True:
+        return [job["name"]]
+    return [names] if isinstance(names, str) else list(names)
+
+
+def write_heartbeats(job, output, code, sha=None):
+    """Write this job's heartbeat into the working tree, so it rides the same commit as its data.
+
+    Written afterwards through the contents API it landed in a second commit, seconds late, and the
+    two drifted apart for good: on 31 December team_summary.json said 15:30Z while its heartbeat
+    still said 30 December 15:56Z, and the check that reads them called a working job stopped.
+    `heartbeat_at` lets the marker carry the artefact's own stamp instead of the wall clock.
+    """
+    names = heartbeat_names(job)
+    if not names:
+        return []
+    at = None
+    if job.get("heartbeat_at"):
+        rel, key = job["heartbeat_at"]
+        path = Path(WORK_DIR) / rel
+        try:
+            at = json.loads(path.read_text(encoding="utf-8")).get(key)
+        except Exception:  # noqa: BLE001 - a missing stamp falls back to the clock
+            at = None
+    if not (isinstance(at, str) and at.endswith("Z")):
+        at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    first = next((ln.strip() for ln in (output or "").splitlines() if ln.strip()), "")
+    body = json.dumps({"job": None, "last_run_utc": at,
+                       "summary": {"rows": [first] if first else [], "exit": code},
+                       "runner": sha or ""}, ensure_ascii=False, indent=1) + "\n"
+    written = []
+    for name in names:
+        path = Path(WORK_DIR) / "data_private" / "heartbeat" / ("%s.json" % name)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body.replace('"job": null', '"job": "%s"' % name), encoding="utf-8")
+            written.append(name)
+        except OSError:
+            continue
+    return written
+
+
 def commit_and_push(job):
     """Commit what the run wrote and push it, surviving the heartbeat race. Returns the sha."""
     staged = _git(["add", "-A"] + job["add"], WORK_DIR)
@@ -500,6 +552,7 @@ def run_one(job, now=None):
         log_run(job, code)
         if code == 0:
             write_meta(job)
+            write_heartbeats(job, output, code)
         sha = commit_and_push(job) if code == 0 else None
         if code == 0 and job.get("mirror"):
             for path in job["mirror"]:
@@ -509,19 +562,11 @@ def run_one(job, now=None):
                           % (stamp(now), job["name"], path, mirrored), flush=True)
         after = read_value(job.get("rows"))
         took = time.time() - started
-        if code == 0 and job.get("heartbeat"):
-            # A job without a heartbeat is a job nobody can see: /api/health reads these files.
-            first = next((ln.strip() for ln in output.splitlines() if ln.strip()), "")
-            try:
-                put_file("data_private/heartbeat/%s.json" % job["name"],
-                         json.dumps({"last_run_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                     "summary": {"rows": [first] if first else [], "exit": code},
-                                     "runner": sha or ""}, ensure_ascii=False, indent=1) + "\n",
-                         "heartbeat %s %s" % (job["name"],
-                                              datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")))
-            except Exception as exc:  # noqa: BLE001 - the heartbeat must not fail the job
-                print("%s lab %s could not write its heartbeat: %s"
-                      % (stamp(now), job["name"], type(exc).__name__), flush=True)
+        if code == 0 and heartbeat_names(job):
+            # The heartbeat is committed with the data above; this only says which markers went in.
+            print("%s lab %s heartbeat=%s at=%s"
+                  % (stamp(now), job["name"], ",".join(heartbeat_names(job)),
+                     read_value(job.get("heartbeat_at")) or "-"), flush=True)
         if code == 0:
             rows = " rows %s->%s" % (before, after) if job.get("rows") else ""
             print("%s lab %s exit=0 %.0fs%s commit=%s"

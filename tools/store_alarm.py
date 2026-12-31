@@ -55,6 +55,19 @@ STORES = [
     ("copa", ["data_private/copa/state.json", "last_run"], 8, "cup results, storage and display only"),
 ]
 
+# A heartbeat that falls behind the file it describes is its own kind of silence: the store keeps
+# growing while its marker says it stopped (or the marker moves while nothing is written), and both
+# read as healthy from different angles. Six hours is the ceiling because every job here writes at
+# most a few hours apart; a wider gap is a broken marker, not a quiet source.
+# (store, the heartbeat file and key that should track it)
+HEARTBEAT_PAIRS = [
+    ("team_summary", ["data_private/heartbeat/lab_summary.json", "last_run_utc"]),
+    ("egyptian_league", ["data_private/heartbeat/lab_egypt.json", "last_run_utc"]),
+    ("apifootball", ["data_private/heartbeat/apifootball.json", "last_run_utc"]),
+    ("feature_table", ["data_private/heartbeat/lab_feature.json", "last_run_utc"]),
+]
+HEARTBEAT_LAG_H = 6
+
 STATE_PATH = "data_private/heartbeat/store_alarm.json"
 # ثابت من غير أي عدد جوّاه: العنوان هو مفتاح منع التكرار في alerts.shout، ولو فيه عدد
 # كل تشغيلة كانت هتفتح issue جديد.
@@ -128,6 +141,30 @@ def judge(now, read=None, simulate=None):
         rows.append({"store": name, "last": last.strftime("%Y-%m-%dT%H:%M:%SZ") if last else None,
                      "age_h": round(age, 1) if age is not None else None,
                      "limit_h": limit_h, "stale": last is None or age > limit_h, "note": note})
+    return rows
+
+
+def heartbeat_lag(now, read=None):
+    """Stores whose heartbeat and whose own file stamp disagree by more than the limit.
+
+    Judged on the two stamps only: `now` plays no part, because the question is whether the marker
+    and the data describe the same run, not whether either of them is recent (that is `judge`).
+    """
+    read = read or lab_run.read_value
+    store_spec = {name: spec for name, spec, _limit, _note in STORES}
+    rows = []
+    for store, beat_spec in HEARTBEAT_PAIRS:
+        beat = parse(read(beat_spec))
+        data = parse(read(store_spec.get(store)))
+        if beat is None or data is None:
+            continue
+        lag = (data - beat).total_seconds() / 3600
+        rows.append({"store": "heartbeat:" + store,
+                     "last": beat.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "file": data.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "age_h": round(lag, 1), "lag_h": round(lag, 1), "limit_h": HEARTBEAT_LAG_H,
+                     "stale": lag > HEARTBEAT_LAG_H,
+                     "note": "heartbeat is behind the file it describes"})
     return rows
 
 
@@ -388,6 +425,10 @@ def _notify(stale, rows):
         if stale:
             lines = ["%d of %d stores stopped being written:" % (len(stale), len(rows)), ""]
             for r in stale:
+                if r.get("lag_h") is not None:
+                    lines.append("- `%s`: heartbeat %s, file %s (%.1fh behind, limit %dh)"
+                                 % (r["store"], r["last"], r["file"], r["lag_h"], r["limit_h"]))
+                    continue
                 lines.append("- `%s`: last run %s, limit %dh (%s)" % (
                     r["store"],
                     "%.1fh old" % r["age_h"] if r["age_h"] is not None else "never recorded",
@@ -435,7 +476,7 @@ def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=
     """Judge every store, say so in one line per stopped store, and record the verdict."""
     now = now or datetime.now(timezone.utc)
     previous = None if dry_run else _previous()
-    rows = judge(now, read=read, simulate=simulate)
+    rows = judge(now, read=read, simulate=simulate) + heartbeat_lag(now, read=read)
     stale = [r for r in rows if r["stale"]]
     fresh = freshness(now, read=read, read_local=read_local, previous=previous,
                       fetch=(fetch or source_last_moved) if (fetch or fetch_source) else None,

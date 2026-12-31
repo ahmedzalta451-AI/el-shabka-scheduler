@@ -41,3 +41,45 @@ class DueDecision(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeartbeatRidesTheCommit(unittest.TestCase):
+    """The marker has to be written into the tree before the commit, stamped from the artefact.
+
+    Written afterwards through the contents API it landed in a second commit and drifted from the
+    file for good (31 December: file 15:30Z, heartbeat 30 December 15:56Z).
+    """
+
+    def setUp(self):
+        import tempfile
+        from tools import lab_run
+        self.lab_run = lab_run
+        self.tmp = tempfile.mkdtemp()
+        self._work = lab_run.WORK_DIR
+        lab_run.WORK_DIR = self.tmp
+
+    def tearDown(self):
+        self.lab_run.WORK_DIR = self._work
+
+    def _job(self):
+        return {"name": "fotmob", "heartbeat": ["lab_summary"],
+                "heartbeat_at": ["data_private/team_summary.json", "generated_at"]}
+
+    def test_the_marker_carries_the_artefact_stamp(self):
+        import json, os
+        os.makedirs(os.path.join(self.tmp, "data_private"), exist_ok=True)
+        with open(os.path.join(self.tmp, "data_private", "team_summary.json"), "w", encoding="utf-8") as fh:
+            json.dump({"generated_at": "2026-12-31T15:30:40Z"}, fh)
+        written = self.lab_run.write_heartbeats(self._job(), "team_summary: 133 clubs", 0)
+        self.assertEqual(written, ["lab_summary"])
+        with open(os.path.join(self.tmp, "data_private", "heartbeat", "lab_summary.json"), encoding="utf-8") as fh:
+            hb = json.load(fh)
+        self.assertEqual(hb["last_run_utc"], "2026-12-31T15:30:40Z")
+        self.assertEqual(hb["job"], "lab_summary")
+
+    def test_a_missing_artefact_stamp_falls_back_to_the_clock(self):
+        written = self.lab_run.write_heartbeats(self._job(), "", 0)
+        self.assertEqual(written, ["lab_summary"])
+
+    def test_a_job_without_a_heartbeat_writes_nothing(self):
+        self.assertEqual(self.lab_run.write_heartbeats({"name": "copa"}, "", 0), [])

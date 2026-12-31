@@ -238,3 +238,53 @@ class StoreAlarmFreshness(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeartbeatBehindItsFile(unittest.TestCase):
+    """A marker that stops while its file keeps moving is the failure that hid on 31 December.
+
+    team_summary.json was rebuilt at 15:30Z and its heartbeat still said the day before, so the
+    store looked stopped to one reader and healthy to another. The two stamps are compared here,
+    not their age: a quiet source is the other alarm's job.
+    """
+
+    def test_a_heartbeat_a_day_behind_its_file_is_an_alarm(self):
+        beats = {"data_private/heartbeat/lab_summary.json": "2026-12-30T15:56:42Z",
+                 "data_private/team_summary.json": "2026-12-31T15:30:40Z"}
+        rows = store_alarm.heartbeat_lag(NOW, read=lambda spec: beats.get(spec[0]))
+        row = [r for r in rows if r["store"] == "heartbeat:team_summary"][0]
+        self.assertTrue(row["stale"])
+        self.assertAlmostEqual(row["lag_h"], 23.6, places=1)
+
+    def test_a_heartbeat_within_the_limit_is_quiet(self):
+        beats = {"data_private/heartbeat/lab_egypt.json": "2026-12-31T12:00:00Z",
+                 "data_private/egyptian_league/_state.json": "2026-12-31T14:00:00Z"}
+        rows = store_alarm.heartbeat_lag(NOW, read=lambda spec: beats.get(spec[0]))
+        row = [r for r in rows if r["store"] == "heartbeat:egyptian_league"][0]
+        self.assertFalse(row["stale"])
+        self.assertAlmostEqual(row["lag_h"], 2.0, places=1)
+
+    def test_a_missing_stamp_is_not_judged(self):
+        rows = store_alarm.heartbeat_lag(NOW, read=lambda spec: None)
+        self.assertEqual(rows, [])
+
+    def test_the_lag_reaches_the_alarm_body(self):
+        beats = {"data_private/heartbeat/lab_summary.json": "2026-12-30T15:56:42Z",
+                 "data_private/team_summary.json": "2026-12-31T15:30:40Z"}
+
+        def read(spec):
+            if spec[0] in beats:
+                return beats[spec[0]]
+            return stamp(0.1)
+
+        shouts = []
+        _shout = store_alarm.alerts.shout
+        store_alarm.alerts.shout = lambda kind, title, lines, force=False, public_lines=None: (
+            shouts.append((kind, lines)) or ("opened", "url"))
+        try:
+            code = store_alarm.check(now=NOW, read=read, write=lambda *a: None, notify=True)
+        finally:
+            store_alarm.alerts.shout = _shout
+        self.assertEqual(code, 1)
+        self.assertTrue(any("heartbeat:team_summary" in line and "behind" in line
+                            for _kind, lines in shouts for line in lines))
