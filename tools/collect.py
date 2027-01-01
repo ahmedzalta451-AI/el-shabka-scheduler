@@ -249,6 +249,12 @@ def maybe_copa():
     _copa_checked[0] = now
     code = call("copa")
     if code == 200:
+        # الإنذار بيتقفل لما الحالة تروح، وإلا بيفضل مفتوح للأبد والناس تتعلم تتجاهله.
+        try:
+            alerts.clear_alarm("copa", lambda t: "King's Cup feed is failing" in t)
+        except Exception as exc:  # noqa: BLE001 - التنضيف مايوقعش الكوليكتور
+            print("%s could not clear the copa alarm: %s"
+                  % (time.strftime("%H:%M:%SZ", time.gmtime()), type(exc).__name__), flush=True)
         return
     msg = "%s copa call returned http=%s" % (time.strftime("%H:%M:%SZ", time.gmtime()), code)
     print(msg, flush=True)

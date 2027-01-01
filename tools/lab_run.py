@@ -568,6 +568,9 @@ def run_one(job, now=None):
                   % (stamp(now), job["name"], ",".join(heartbeat_names(job)),
                      read_value(job.get("heartbeat_at")) or "-"), flush=True)
         if code == 0:
+            # الإنذار بيتقفل لما الجوب يرجع ينجح، وإلا كل فشل بيولّد Issue مفتوح للأبد
+            # والناس تتعلم تتجاهل الإنذارات (زي #20 النهاردة: فشل ١:١٢ ونجح ٦:٠٢ وفضل مفتوح).
+            _clear(job)
             rows = " rows %s->%s" % (before, after) if job.get("rows") else ""
             print("%s lab %s exit=0 %.0fs%s commit=%s"
                   % (stamp(now), job["name"], took, rows, sha or "-"), flush=True)
@@ -593,6 +596,18 @@ def run_one(job, now=None):
             "- %s: %s" % (type(exc).__name__, str(exc)[:500]),
             "- nothing was collected this cycle",
         ])
+
+
+def _clear(job):
+    """يقفل إنذارات الجوب اللي حالتها راحت. التنضيف مايوقعش الباص."""
+    name = job["name"]
+    for frag in ("the %s collector failed inside the public loop" % name,
+                 "the %s collector could not start inside the public loop" % name):
+        try:
+            alerts.clear_alarm("lab-%s" % name, lambda t, f=frag: t == f)
+        except Exception as exc:  # noqa: BLE001
+            print("%s lab %s could not clear its alarm: %s" % (stamp(), name,
+                                                              type(exc).__name__), flush=True)
 
 
 def _shout(job, title, lines):
