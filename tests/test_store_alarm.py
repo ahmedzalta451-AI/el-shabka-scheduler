@@ -236,6 +236,100 @@ class StoreAlarmFreshness(unittest.TestCase):
         self.assertEqual(record["freshness"]["source_newest_day"], "2026-12-18")
 
 
+class LeagueByLeagueSourceGate(unittest.TestCase):
+    """A league is judged against its own file, not against the healthiest one of the five."""
+
+    def setUp(self):
+        self.shouts = []
+        self._shout = store_alarm.alerts.shout
+        self._clear = store_alarm.alerts.clear_alarm
+        self._read_file = store_alarm.lab_run.read_file
+        store_alarm.alerts.shout = lambda kind, title, lines, force=False, public_lines=None: (
+            self.shouts.append((kind, title, lines, public_lines)) or ("opened", "url"))
+        store_alarm.alerts.clear_alarm = lambda kind, match: []
+        store_alarm.lab_run.read_file = lambda path: None
+
+    def tearDown(self):
+        store_alarm.alerts.shout = self._shout
+        store_alarm.alerts.clear_alarm = self._clear
+        store_alarm.lab_run.read_file = self._read_file
+
+    def _read(self, newest):
+        def read(spec):
+            return stamp(1)
+        return read
+
+    def _write(self, *args, **kwargs):
+        return None
+
+    def _record(self, rows):
+        def read(path):
+            if not path.endswith("record.json"):
+                return None
+            return json.dumps({"entries": rows})
+        return read
+
+    def _leagues(self, **days):
+        from datetime import date as _date
+        return lambda now=None: {k: _date(*[int(x) for x in v.split("-")]) for k, v in days.items()}
+
+    def test_the_league_that_did_not_publish_is_the_one_named(self):
+        # England's file carries the 10th, Italy's stops at the 6th, and our record has a settled
+        # Serie A match on the 10th: Italy is the gap, England is not.
+        rows = [{"date": "2026-12-10", "competition": "الدوري الإنجليزي", "result": {"res": "H"}},
+                {"date": "2026-12-10", "competition": "الدوري الإيطالي (سيري آ)", "result": {"res": "A"}},
+                {"date": "2026-12-16", "competition": "الدوري الإنجليزي", "result": None}]
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-10"), write=self._write,
+                                 read_local=self._record(rows), notify=True,
+                                 fetch_league=self._leagues(E0="2026-12-10", I1="2026-12-06"))
+        self.assertEqual(code, 1)
+        fresh = [s for s in self.shouts if s[0] == "freshness"][0]
+        text = " ".join(fresh[2])
+        self.assertIn("I1", text)
+        self.assertNotIn("E0", text, "a league that published is not the alarm")
+
+    def test_every_league_covered_is_quiet_even_when_the_files_are_days_old(self):
+        # the 22-25 December shape: nothing was played, so nothing is owed and age is not a verdict
+        rows = [{"date": "2026-12-10", "competition": "الدوري الإنجليزي", "result": {"res": "H"}},
+                {"date": "2026-12-16", "competition": "الدوري الإنجليزي", "result": None}]
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-10"), write=self._write,
+                                 read_local=self._record(rows), notify=True,
+                                 fetch_league=self._leagues(E0="2026-12-10", SP1="2026-12-09"))
+        self.assertEqual(code, 0)
+        self.assertEqual([s for s in self.shouts if s[0] == "freshness"], [])
+
+    def test_a_matchday_inside_the_owed_window_is_not_an_alarm_yet(self):
+        # the source writes results the same evening; an hour after the matchday is not a stall
+        rows = [{"date": "2026-12-14", "competition": "الدوري الإنجليزي", "result": {"res": "H"}},
+                {"date": "2026-12-20", "competition": "الدوري الإنجليزي", "result": None}]
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                                 read_local=self._record(rows), notify=True,
+                                 fetch_league=self._leagues(E0="2026-12-13"))
+        self.assertEqual(code, 0)
+
+    def test_a_record_without_competitions_still_uses_the_calendar_rule(self):
+        # older record shapes have no competition field: the per-league map is empty and the
+        # aggregate rule has to keep working rather than silently judging nothing
+        frozen = NOW - timedelta(days=6)
+        code = store_alarm.check(now=NOW, read=self._read("2026-12-14"), write=self._write,
+                                 read_local=self._record([{"date": "2026-12-10", "result": {"res": "H"}},
+                                                          {"date": "2026-12-16", "result": None}]),
+                                 notify=True, fetch=lambda now=None: frozen,
+                                 fetch_league=lambda now=None: {})
+        self.assertEqual(code, 1)
+        fresh = [s for s in self.shouts if s[0] == "freshness"][0]
+        self.assertTrue(any("football-data.co.uk" in line for line in fresh[2]))
+
+    def test_the_verdict_carries_both_sides_per_league(self):
+        rows = [{"date": "2026-12-10", "competition": "الدوري الإنجليزي", "result": {"res": "H"}}]
+        fresh = store_alarm.freshness(NOW, read=self._read("2026-12-10"),
+                                      read_local=self._record(rows), previous=None,
+                                      fetch_league=self._leagues(E0="2026-12-10"))
+        self.assertEqual(fresh["source_newest_by_league"], {"E0": "2026-12-10"})
+        self.assertEqual(fresh["record_newest_by_league"], {"E0": "2026-12-10"})
+        self.assertEqual(fresh["league_gaps"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

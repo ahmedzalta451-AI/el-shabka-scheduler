@@ -33,7 +33,7 @@ import json
 import os
 import sys
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 import alerts
 import lab_run
@@ -86,6 +86,16 @@ FRESH_RECORD = os.path.join(os.environ.get("SHABKA_SITE_DIR") or ".", "data", "r
 FRESH_GAP_H = 24
 SOURCE_URL = "https://www.football-data.co.uk/mmz4281/2627/%s.csv"
 SOURCE_LEAGUES = ("E0", "SP1", "I1", "D1", "F1")
+# Five files are five separate publications, so each league is judged on its own: a league that
+# published says nothing about one that did not, and judging them together let a stale file hide
+# behind a fresh one. The record names the competition in Arabic; the code is the file it lives in.
+SOURCE_LEAGUE_RECORD = (
+    ("E0", "الدوري الإنجليزي"),
+    ("SP1", "الدوري الإسباني"),
+    ("I1", "الدوري الإيطالي"),
+    ("D1", "الدوري الألماني"),
+    ("F1", "الدوري الفرنسي"),
+)
 # the source's Last-Modified is a network read: keep it, do not ask on every half-hour pass
 SOURCE_RECHECK_H = 6
 # The five leagues the source publishes, by the label our own record gives them. The source files
@@ -310,7 +320,62 @@ def _five_league_calendar(raw, now):
     return last_finished, next_match
 
 
-def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, fetch_newest=None):
+def source_newest_day_by_league(now=None, opener=None):
+    """{league: newest match date its own file publishes}, one request per league.
+
+    The same five files source_newest_day reads, kept apart instead of collapsed into one maximum:
+    the alarm has to name the league that is missing results, not the healthiest one.
+    """
+    now = now or datetime.now(timezone.utc)
+    opener = opener or urllib.request.urlopen
+    out = {}
+    for league in SOURCE_LEAGUES:
+        url = (SOURCE_URL % league) + "?cb=%d" % int(now.timestamp())
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; el-shabka-lab)"})
+            with opener(request, timeout=20) as response:
+                raw = response.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - an unreachable source is not a verdict on the data
+            continue
+        for line in reversed(raw.splitlines()):
+            cells = line.split(",")
+            if len(cells) < 2:
+                continue
+            try:
+                when = datetime.strptime(cells[1].strip(), "%d/%m/%Y").date()
+            except ValueError:
+                continue
+            out[league] = when
+            break
+    return out
+
+
+def _league_last_finished(raw):
+    """{league: last settled match date in it} from our own public record.
+
+    Rows without a competition (or an older record shape) leave the map empty, and an empty map
+    only means the per-league judgement has nothing to say: the aggregate rule still runs.
+    """
+    try:
+        entries = json.loads(raw or "{}").get("entries") or []
+    except ValueError:
+        return {}
+    out = {}
+    for code, name in SOURCE_LEAGUE_RECORD:
+        for entry in entries:
+            if not str(entry.get("competition") or "").startswith(name):
+                continue
+            if not (entry.get("result") or {}).get("res"):
+                continue
+            when = day(entry.get("date"))
+            when = when.date() if isinstance(when, datetime) else when
+            if when and (code not in out or when > out[code]):
+                out[code] = when
+    return out
+
+
+def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, fetch_newest=None,
+              fetch_league=None):
     """Is the table still taking new data, and if not, has its source stopped publishing?
 
     Judged on dates only: the newest row in the table against the newest finished match in our own
@@ -351,6 +416,22 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, f
             moved, checked = fetched, now
     source_age_h = round((now - moved).total_seconds() / 3600, 1) if moved else None
 
+    # Per league, the only judgement that says something: does our own record hold a settled match
+    # this file has not published? File age alone cannot tell a holiday from a dead source.
+    league_published = {}
+    for code, value in (prior.get("source_newest_by_league") or {}).items():
+        when = day(value) if isinstance(value, str) else value
+        if isinstance(when, datetime):
+            when = when.date()
+        if when:
+            league_published[code] = when
+    league_checked = parse(prior.get("source_league_checked_at"))
+    if fetch_league and (league_checked is None or (now - league_checked) > timedelta(hours=SOURCE_RECHECK_H)):
+        got = fetch_league(now=now)
+        if got:
+            league_published, league_checked = got, now
+    record_by_league = _league_last_finished(read_local(FRESH_RECORD))
+
     # Is a rewrite even owed? A fixed age limit fired straight through the 22-25 December break,
     # when the five leagues had no match at all: a number cannot tell a quiet week from a dead
     # source. The calendar can. A rewrite is owed once a matchday has finished, and none is owed
@@ -370,7 +451,24 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, f
     if gap_h is not None and gap_h >= FRESH_GAP_H:
         reasons.append("the table is %.1fh behind what the source has published (newest row %s, source newest %s)"
                        % (gap_h, table_day.date(), published))
-    if owed and not covered and moved and not quiet:
+    league_gaps = []
+    if league_published and not quiet:
+        for code, rec_day in sorted(record_by_league.items()):
+            src_day = league_published.get(code)
+            if isinstance(src_day, datetime):
+                src_day = src_day.date()
+            if not src_day or rec_day <= src_day:
+                continue
+            owed_at = datetime.combine(rec_day, time(23, 59), tzinfo=timezone.utc) + timedelta(hours=OWED_AFTER_H)
+            if now <= owed_at:
+                continue
+            league_gaps.append({"league": code, "record": rec_day.strftime("%Y-%m-%d"),
+                                "source": src_day.strftime("%Y-%m-%d")})
+    for gap in league_gaps:
+        reasons.append("our record has a settled %s match on %s and the %s file's newest row is %s, "
+                       "so a rewrite is owed %dh after that matchday"
+                       % (gap["league"], gap["record"], gap["league"], gap["source"], OWED_AFTER_H))
+    if not league_published and owed and not covered and moved and not quiet:
         reasons.append("football-data.co.uk has not rewritten its five league files since %s, "
                        "and a matchday finished on %s (a rewrite is owed %dh after it; %s)"
                        % (moved.strftime("%Y-%m-%dT%H:%M:%SZ"), last_finished.date(),
@@ -390,6 +488,10 @@ def freshness(now=None, read=None, read_local=None, fetch=None, previous=None, f
         "rewrite_owed": owed,
         "quiet_no_matches": quiet,
         "calendar_note": calendar_note,
+        "source_newest_by_league": {k: v.strftime("%Y-%m-%d") for k, v in sorted(league_published.items())},
+        "record_newest_by_league": {k: v.strftime("%Y-%m-%d") for k, v in sorted(record_by_league.items())},
+        "source_league_checked_at": league_checked.strftime("%Y-%m-%dT%H:%M:%SZ") if league_checked else None,
+        "league_gaps": league_gaps,
         "stale": bool(reasons),
         "reasons": reasons,
     }
@@ -472,7 +574,7 @@ def _notify_freshness(fresh, previous=None):
 
 
 def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=True,
-          fetch_source=False, fetch=None, read_local=None, fetch_newest=None):
+          fetch_source=False, fetch=None, read_local=None, fetch_newest=None, fetch_league=None):
     """Judge every store, say so in one line per stopped store, and record the verdict."""
     now = now or datetime.now(timezone.utc)
     previous = None if dry_run else _previous()
@@ -480,7 +582,8 @@ def check(now=None, read=None, write=None, simulate=None, dry_run=False, notify=
     stale = [r for r in rows if r["stale"]]
     fresh = freshness(now, read=read, read_local=read_local, previous=previous,
                       fetch=(fetch or source_last_moved) if (fetch or fetch_source) else None,
-                      fetch_newest=(fetch_newest or source_newest_day) if (fetch_newest or fetch_source) else None)
+                      fetch_newest=(fetch_newest or source_newest_day) if (fetch_newest or fetch_source) else None,
+                      fetch_league=(fetch_league or source_newest_day_by_league) if (fetch_league or fetch_source) else None)
     for r in stale:
         print("%s store ALARM %s: last run %s, limit %dh, %s"
               % (lab_run.stamp(now), r["store"],
