@@ -141,23 +141,10 @@ DUE = [
     #     "timeout": 1500,
     #     "add": ["data_private/365scores", "data_private/heartbeat"],
     # },
-    {
-        # The private repo's daily backfill stopped with its minutes. Free plan: a 100-call ceiling and
-        # --cap 90, so it runs once a day and its own counter stops a second pass in the same day.
-        # Raw payloads stay in data_private/apifootball: the licence allows storing and training,
-        # not publishing.
-        "name": "apifootball",
-        "steps": [["tools/apifootball_collect.py", "backfill",
-                   "--from", "2022-07-01", "--to", "2025-06-30",
-                   "--max-fixtures", "0", "--cap", "90",
-                   "--min-interval", "6.5", "--quiet"]],
-        "needs_env": "API_FOOTBALL_KEY",
-        "heartbeat": True,
-        "last": ["data_private/apifootball/state/calls.jsonl", "ts"],
-        "cadence_min": 1440,
-        "timeout": 1800,
-        "add": ["data_private/apifootball", "data/apifootball", "data_private/heartbeat"],
-    },
+    # API-Football is not in this table: this workflow does not carry API_FOOTBALL_KEY, so every
+    # pass recorded a failure and collected nothing. The lab repo's apifootball-backfill workflow
+    # owns it (it has the key and a 45-minute budget for the 90 calls), and the site's lab port
+    # takes the first slice of the day at 04:00 UTC.
     {
         # Cup results are storage and display only: the ESPN terms we work under do not allow
         # training on their data, so nothing here reaches the feature table or the model. The
